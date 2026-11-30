@@ -175,6 +175,11 @@ fn alert(mtm: MainThreadMarker, title: &str, text: &str, buttons: &[&str], link:
     r - NSAlertFirstButtonReturn
 }
 
+/// Ask the user whether to trust a theme file (see `trust`). Must run on the main thread.
+pub fn confirm_trust(mtm: MainThreadMarker, title: &str, text: &str) -> bool {
+    alert(mtm, title, text, &["Don't Trust", "Trust"], false) == 1
+}
+
 /// "Get more themes at theames.poplel.xyz", clickable.
 fn themes_link(mtm: MainThreadMarker) -> Retained<NSTextField> {
     let url = NSURL::URLWithString(&NSString::from_str(THEMES_URL)).expect("valid URL");

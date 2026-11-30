@@ -388,6 +388,18 @@ pub fn message(text: &str) {
     }
 }
 
+/// A Yes/No question in a native message box (on top, warning icon). True for Yes.
+pub fn confirm(title: &str, text: &str) -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(hwnd: *mut std::ffi::c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
+    }
+    let (t, c) = (wide(&format!("{title}\n\n{text}")), wide("Theames"));
+    // SAFETY: NUL-terminated buffers that outlive the call. MB_YESNO 0x4 | MB_ICONWARNING 0x30 |
+    // MB_DEFBUTTON2 0x100 (No is the default) | MB_SETFOREGROUND 0x10000 | MB_TOPMOST 0x40000. IDYES = 6.
+    unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), 0x4 | 0x30 | 0x100 | 0x10000 | 0x40000) == 6 }
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }

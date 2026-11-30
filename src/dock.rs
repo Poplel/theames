@@ -53,18 +53,19 @@ pub fn run(work: impl FnOnce() -> Result<()> + Send + 'static) -> Result<()> {
     Ok(())
 }
 
-/// Give every Teams launch in this login session the debug port, however Teams is started (its
-/// Dock icon, Spotlight, a link): launchd hands this variable to the apps it launches. It lasts
-/// until logout; Theames sets it again when it starts at login. (Without it Theames still notices a
-/// portless Teams and restarts it with the port, but that shows as a quick restart.)
-pub fn set_session_env(port: u16) {
+/// Give every Teams launch in this login session the Theames extension, however Teams is started
+/// (its Dock icon, Spotlight, a link): launchd hands this variable to the apps it launches. It
+/// lasts until logout; Theames sets it again when it starts at login. (Without it Theames still
+/// notices a Teams without the extension and restarts it, but that shows as a quick restart.)
+/// It replaces the debug-port value Theames 1.x put there.
+pub fn set_session_env() {
     let ok = Command::new("launchctl")
-        .args(["setenv", "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", &crate::teams::browser_arg_env(port)])
+        .args(["setenv", "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", &crate::teams::browser_arg_env()])
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
     if !ok {
-        eprintln!("[theames] could not set the Teams debug port for this session");
+        eprintln!("[theames] could not set the Teams extension for this session");
     }
 }
 

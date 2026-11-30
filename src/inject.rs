@@ -61,7 +61,13 @@ fn resolve_background(themes_dir: &Path, cfg: &Config) -> Result<Bg> {
         return Ok(none);
     };
     let (file, name) = split_ref(reference);
-    let theame = Theame::open(&themes_dir.join(file))?;
+    let theame = match Theame::open(&themes_dir.join(file)) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("[theames] skipping background {reference}: {e:#}");
+            return Ok(none);
+        }
+    };
     let Some(bg) = theame.manifest.backgrounds.iter().find(|b| b.name == name) else {
         eprintln!("[theames] background \"{name}\" not found in {file}");
         return Ok(none);
@@ -84,7 +90,13 @@ fn chats_css(themes_dir: &Path, cfg: &Config) -> Result<String> {
         return Ok(String::new());
     };
     let (file, name) = split_ref(reference);
-    let theame = Theame::open(&themes_dir.join(file))?;
+    let theame = match Theame::open(&themes_dir.join(file)) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("[theames] skipping chat theme {reference}: {e:#}");
+            return Ok(String::new());
+        }
+    };
     let Some(chat) = theame.manifest.chats.iter().find(|c| c.name == name) else {
         eprintln!("[theames] chat theme \"{name}\" not found in {file}");
         return Ok(String::new());

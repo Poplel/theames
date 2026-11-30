@@ -1,7 +1,7 @@
-// Theames bootstrap: injected into every Teams page. Sets up the page->Theames
-// bridge, a floating launcher button, and the theme-manager panel. Idempotent.
-// Talks to Theames via the CDP binding window.__theamesSend; replies arrive via
-// window.__theamesOnResponse.
+// Theames bootstrap: a content script of the Theames extension, in every Teams page. Sets up the
+// page->Theames bridge, the "..." menu item and the theme-manager panel. Idempotent.
+// Talks to Theames through window.__theamesSend (shim.js -> the extension's encrypted channel);
+// replies arrive via window.__theamesOnResponse.
 (function () {
   // Self-cleaning: if a previous bootstrap ran on this page, tear down its
   // listeners and UI before setting up again. This prevents stale handlers from
@@ -20,6 +20,9 @@
     listeners = [];
     var p = document.getElementById('theames-panel');
     if (p) p.remove();
+    var up = document.getElementById('theames-update-prompt');
+    if (up) up.remove();
+    if (promptTimer) { clearTimeout(promptTimer); promptTimer = null; }
     window.__theamesFlyoutHooked = false;
     // Stop re-adding our "..." menu item and take it out (also what uninstalling relies on).
     menuWatchers.forEach(function (w) { try { w[1].disconnect(); } catch (e) {} w[0].__theamesObserved = false; });
@@ -30,6 +33,7 @@
     // orphaned and stack with its re-enabled copy (duplicate overlays, fighting
     // observers = flicker).
     Object.keys(activeMods).forEach(disableMod);
+    wantedMods = {};
     setTransparency(false);
   };
 
@@ -79,16 +83,28 @@
     (document.head || document.documentElement).appendChild(s);
   }
 
+  // Mods are files of the Theames extension that the browser injects (see shim.js): this page
+  // only says which mods (and which exact versions) it wants. Each injected file calls
+  // __theamesRunMod(name, hash, fn); anything this page didn't ask for is ignored.
+  var wantedMods = {}; // ref -> 'sha:<hash>'
   function enableMod(mod) {
     if (activeMods[mod.name]) return;
-    var tracked = { nodes: [], observers: [], intervals: [], timeouts: [], source: mod.source };
+    wantedMods[mod.name] = mod.source;
+  }
+  window.__theamesRunMod = function (name, hash, fn) {
+    if (wantedMods[name] !== 'sha:' + hash || activeMods[name]) return;
+    runTracked(name, 'sha:' + hash, fn);
+  };
+
+  function runTracked(name, source, fn) {
+    var tracked = { nodes: [], observers: [], intervals: [], timeouts: [], source: source };
     var RealMO = window.MutationObserver;
     var RealSI = window.setInterval;
     var RealST = window.setTimeout;
 
     // Record nodes the mod inserts. Only the mod's SYNCHRONOUS additions count: JS is
-    // single-threaded, so while its source evaluates nothing else (React!) can add
-    // nodes. Watching longer would also record Teams' own nodes and delete them on disable.
+    // single-threaded, so while it runs nothing else (React!) can add nodes. Watching longer
+    // would also record Teams' own nodes and delete them on disable.
     tracked.ourObs = new RealMO(function () {});
     tracked.ourObs.observe(document.documentElement, { childList: true, subtree: true });
 
@@ -99,7 +115,7 @@
 
     // Expose the background for old-style mods that reference it as a global.
     window.imageBase64Background = window.__theame.background || '';
-    try { (0, eval)(mod.source); } catch (e) { console.error('[theames] mod ' + mod.name + ' failed', e); }
+    try { fn.call(window); } catch (e) { console.error('[theames] mod ' + name + ' failed', e); }
 
     window.MutationObserver = RealMO;
     window.setInterval = RealSI;
@@ -110,7 +126,7 @@
       }
     });
     tracked.ourObs.disconnect();
-    activeMods[mod.name] = tracked;
+    activeMods[name] = tracked;
   }
 
   function disableMod(name) {
@@ -227,11 +243,15 @@
     var want = {};
     (theme && theme.mods || []).forEach(function (m) { want[m.name] = m; });
     Object.keys(activeMods).forEach(function (name) { if (!want[name]) disableMod(name); });
+    wantedMods = {};
+    var files = [];
     (theme && theme.mods || []).forEach(function (m) {
-      // A variable change rewrites the mod's source: restart it so it picks the value up.
+      // A variable change makes a new version of the mod (new hash): restart it with that one.
       if (activeMods[m.name] && activeMods[m.name].source !== m.source) disableMod(m.name);
       enableMod(m);
+      if (!activeMods[m.name] && m.file) files.push(m.file);
     });
+    if (files.length && window.__theamesLoadMods) window.__theamesLoadMods(files);
   }
 
   window.__theamesApplyTheme = function () {
@@ -367,14 +387,30 @@
           [ir, el('span', { text: 'icon · ' + t.name })]));
       }
       if ((t.variables || []).length) rows.push(variableRows(t));
-      // this theme's own auto-update toggle
+      // this theme's own "check for updates" toggle (off = never offered an update)
       var au = el('input', { type: 'checkbox', 'data-tid': 'theames-theme-auto', 'data-file': t.file, style: 'margin:0;cursor:pointer' });
       au.checked = t.autoUpdate !== false;
       au.addEventListener('change', function () { req('setThemeAutoUpdate', { file: t.file, on: au.checked }); });
       rows.push(el('label', { style: 'display:flex;gap:8px;align-items:center;padding:6px 0 0;margin-top:6px;border-top:1px solid #333;cursor:pointer;font-size:12px;opacity:.8' },
-        [au, el('span', { text: 'Update automatically' })]));
-      sections.push(el('div', { style: 'margin:10px 0;padding:8px;border:1px solid #3a3a3a;border-radius:8px' },
-        [el('div', { text: t.name + '  ' + (t.version || ''), style: 'font-weight:600;margin-bottom:4px' })].concat(rows)));
+        [au, el('span', { text: 'Check for updates' })]));
+      // A file Theames hasn't verified (added by hand, or changed since it was trusted) is never
+      // applied: its parts can't be picked until the user trusts it in Theames' own native dialog.
+      var head = [el('div', { text: t.name + '  ' + (t.version || ''), style: 'font-weight:600;margin-bottom:4px' })];
+      if (t.trust && t.trust !== 'trusted') {
+        rows.forEach(function (r) { [].forEach.call(r.querySelectorAll ? r.querySelectorAll('input,button') : [], function (i) { i.disabled = true; }); r.style.opacity = '.45'; });
+        var changed = t.trust === 'changed';
+        var trustBtn = el('button', { text: 'Trust\u2026', 'data-tid': 'theames-trust-theme', 'data-file': t.file, style: btnStyle(changed ? '#a4262c' : '#5b5fc7') + ';padding:4px 10px;flex:none',
+          onclick: function () {
+            trustBtn.disabled = true; trustBtn.textContent = 'Answer the Theames dialog\u2026';
+            req('trustTheme', { file: t.file }).then(function () { openPanel(); }).catch(function () { openPanel(); });
+          } });
+        head.push(el('div', { 'data-tid': 'theames-untrusted', style: 'display:flex;gap:8px;align-items:center;margin:4px 0 8px;padding:6px 8px;border-radius:6px;font-size:12px;background:' + (changed ? '#4a1c1f' : '#2b2d4a') }, [
+          el('span', { text: changed
+            ? '\u26a0 This file changed since you trusted it, so Theames isn\u2019t loading it.'
+            : 'Added outside Theames\u2019 updates. Not loaded until you trust it.', style: 'flex:1' }),
+          trustBtn]));
+      }
+      sections.push(el('div', { 'data-file': t.file, style: 'margin:10px 0;padding:8px;border:1px solid #3a3a3a;border-radius:8px' }, head.concat(rows)));
     });
 
     // "Default Teams" is a built-in theme card first in the list. Its rows are the
@@ -440,45 +476,74 @@
       }
     });
 
-    // Settings: automatic updates (Theames + themes), with a "Check now".
+    // Settings: background update checks, with a "Check now". Nothing installs until the user
+    // picks Update on one of the offers (or "Update all").
     var upd = el('div', { style: 'margin:10px 0;padding:8px;border:1px solid #3a3a3a;border-radius:8px' });
-    var wasChecking = false, pollTimer = null;
+    var wasBusy = false, pollTimer = null;
     function renderUpdates(u) {
       while (upd.firstChild) upd.removeChild(upd.firstChild);
-      var cb = el('input', { type: 'checkbox', 'data-tid': 'theames-auto-update', style: 'width:16px;height:16px;margin:0;cursor:pointer' });
+      var busy = !!(u.checking || u.installing);
+      var cb = el('input', { type: 'checkbox', 'data-tid': 'theames-auto-check', style: 'width:16px;height:16px;margin:0;cursor:pointer' });
       cb.checked = !!u.auto;
-      cb.addEventListener('change', function () { req('setAutoUpdate', { on: cb.checked }).then(renderUpdates).then(poll); });
-      var when = u.lastCheck && !u.checking ? ' \u00b7 checked ' + new Date(u.lastCheck * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '';
+      cb.addEventListener('change', function () { req('setAutoCheck', { on: cb.checked }).then(renderUpdates).then(poll); });
+      var when = u.lastCheck && !busy ? ' \u00b7 checked ' + new Date(u.lastCheck * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '';
       var check = el('button', { text: u.checking ? 'Checking\u2026' : 'Check now', 'data-tid': 'theames-check-updates', style: btnStyle('#444') + ';padding:4px 10px;flex:none',
         onclick: function () { req('checkUpdates').then(renderUpdates).then(poll); } });
-      if (u.checking) check.disabled = true;
+      if (busy) check.disabled = true;
       upd.appendChild(el('div', { text: 'Settings', style: 'font-weight:600;margin-bottom:4px' }));
       upd.appendChild(el('label', { style: 'display:flex;gap:8px;align-items:center;padding:2px 0;cursor:pointer' },
-        [cb, el('span', { text: 'Update Theames automatically' })]));
+        [cb, el('span', { text: 'Check for updates automatically' })]));
       upd.appendChild(el('div', { style: 'display:flex;gap:8px;align-items:center;margin-top:6px' }, [
         el('span', { 'data-tid': 'theames-update-status', text: 'Theames ' + u.version + (u.message ? ' \u00b7 ' + u.message : '') + when,
           style: 'flex:1;font-size:12px;' + (u.error ? 'color:#ff9a9a' : 'opacity:.75') }), check]));
-      // a check that just installed themes: show the new versions
-      if (wasChecking && !u.checking && /^Updated/.test(u.message || '')) setTimeout(openPanel, 600);
-      wasChecking = !!u.checking;
+      var offers = u.available || [];
+      if (offers.length) {
+        var list = el('div', { 'data-tid': 'theames-update-offers', style: 'margin-top:8px;padding-top:8px;border-top:1px solid #333' });
+        offers.forEach(function (o) {
+          var label = o.name + (o.from ? ' ' + o.from + ' \u2192 ' + o.to : ' ' + o.to) +
+            (o.replaces && o.replaces.length ? ' (replaces ' + o.replaces.map(function (f) { return f.replace(/\.theame$/, ''); }).join(', ') + ')' : '') +
+            (o.id === 'app' ? ' \u00b7 restarts Theames' : '');
+          var b = el('button', { text: 'Update', 'data-tid': 'theames-install-update', 'data-id': o.id, style: btnStyle('#5b5fc7') + ';padding:4px 10px;flex:none',
+            onclick: function () { req('installUpdates', { which: o.id }).then(renderUpdates).then(poll); } });
+          if (busy) b.disabled = true;
+          list.appendChild(el('div', { style: 'display:flex;gap:8px;align-items:center;padding:3px 0' },
+            [el('span', { text: label, style: 'flex:1;font-size:12px' }), b]));
+        });
+        if (offers.length > 1) {
+          var all = el('button', { text: u.installing ? 'Installing\u2026' : 'Update all', 'data-tid': 'theames-install-all', style: btnStyle('#5b5fc7') + ';margin-top:6px;width:100%',
+            onclick: function () { req('installUpdates', { which: 'all' }).then(renderUpdates).then(poll); } });
+          if (busy) all.disabled = true;
+          list.appendChild(all);
+        }
+        upd.appendChild(list);
+      }
+      // an install that just finished: reopen so the panel shows the new versions
+      if (wasBusy && !busy && /^Updated/.test(u.message || '')) setTimeout(openPanel, 600);
+      wasBusy = busy;
       return u;
     }
     function poll(u) {
-      if (!u || !u.checking || pollTimer) return;
+      if (!u || !(u.checking || u.installing) || pollTimer) return;
       pollTimer = setTimeout(function () {
         pollTimer = null;
         if (!document.getElementById(PANEL_ID)) return;
         req('getUpdates').then(renderUpdates).then(poll).catch(function () {});
       }, 1000);
     }
-    req('getUpdates').then(renderUpdates).then(poll).catch(function () { upd.style.display = 'none'; });
+    // never hidden: if Theames can't be reached the version and Check now still show, with why
+    function updatesUnavailable(e) {
+      renderUpdates({ version: data.version || '?', auto: true, message: "Couldn't get the update status from Theames" + (e && e.message ? ' (' + e.message + ')' : ''), error: true, available: [] });
+    }
+    req('getUpdates').then(renderUpdates).then(poll).catch(updatesUnavailable);
 
     var card = el('div', {
       style: 'width:380px;max-width:92vw;max-height:82vh;overflow:auto;' +
         'background:#1f1f1f;color:#fff;border:1px solid #3a3a3a;border-radius:14px;padding:18px;' +
         'font:13px -apple-system,Segoe UI,sans-serif;box-shadow:0 16px 50px rgba(0,0,0,.6)'
     }, [
-      el('div', { text: 'Theames', style: 'font-size:17px;font-weight:700;margin-bottom:10px' })
+      el('div', { style: 'display:flex;align-items:baseline;gap:8px;margin-bottom:10px' }, [
+        el('span', { text: 'Theames', style: 'font-size:17px;font-weight:700' }),
+        el('span', { text: data.version ? 'v' + data.version : '', 'data-tid': 'theames-version', style: 'font-size:12px;opacity:.6' })])
     ].concat(sections).concat([
       el('div', { style: 'display:flex;gap:8px;margin-top:12px;flex-wrap:wrap' }, [apply, openFolder, close]),
       upd,
@@ -588,10 +653,49 @@
     on(window, 'keydown', activateHandler, true);
   }
 
+  // ---- "Updates available" prompt ------------------------------------------
+  // Theames only checks in the background; this asks the user. "Later" hides it until a check
+  // offers something different (remembered across windows and restarts).
+  var PROMPT_ID = 'theames-update-prompt';
+  var PROMPT_SEEN = 'theames.updates.dismissed';
+  function offersKey(offers) { return offers.map(function (o) { return o.id + '@' + o.to; }).sort().join('|'); }
+  function showUpdatePrompt(u) {
+    var offers = (u && u.available) || [];
+    var old = document.getElementById(PROMPT_ID);
+    if (!offers.length || u.installing || document.getElementById(PANEL_ID)) { if (old) old.remove(); return; }
+    // only in a real window: Teams keeps hidden 1x1 host pages around too
+    if (window.innerWidth < 400 || window.innerHeight < 300) return;
+    var key = offersKey(offers);
+    try { if (localStorage.getItem(PROMPT_SEEN) === key) { if (old) old.remove(); return; } } catch (e) {}
+    if (old && old.getAttribute('data-key') === key) return;
+    if (old) old.remove();
+    var names = offers.map(function (o) { return o.name + ' ' + o.to; }).join(', ');
+    var box = el('div', { id: PROMPT_ID, 'data-key': key, role: 'alertdialog', 'aria-label': 'Theames updates available',
+      style: 'position:fixed;right:20px;bottom:20px;z-index:2147483646;max-width:340px;background:#1f1f1f;color:#fff;' +
+        'border:1px solid #3a3a3a;border-radius:12px;padding:12px 14px;font:13px -apple-system,Segoe UI,sans-serif;box-shadow:0 10px 36px rgba(0,0,0,.55)' }, [
+      el('div', { text: 'Theames updates available', style: 'font-weight:600;margin-bottom:4px' }),
+      el('div', { text: names, style: 'font-size:12px;opacity:.8;margin-bottom:10px' }),
+      el('div', { style: 'display:flex;gap:8px;justify-content:flex-end' }, [
+        el('button', { text: 'Later', 'data-tid': 'theames-update-later', style: btnStyle('#444') + ';padding:5px 12px',
+          onclick: function () { try { localStorage.setItem(PROMPT_SEEN, key); } catch (e) {} box.remove(); } }),
+        el('button', { text: 'Review', 'data-tid': 'theames-update-review', style: btnStyle('#5b5fc7') + ';padding:5px 12px',
+          onclick: function () { box.remove(); openPanel(); } })
+      ])
+    ]);
+    document.body.appendChild(box);
+  }
+  var promptTimer = null;
+  function pollUpdatePrompt() {
+    req('getUpdates').then(showUpdatePrompt).catch(function () {});
+    promptTimer = setTimeout(pollUpdatePrompt, 5 * 60 * 1000);
+  }
+  window.__theamesCheckUpdatePrompt = function () { return req('getUpdates').then(showUpdatePrompt); };
+
   function boot() {
     if (!document.body) { setTimeout(boot, 300); return; }
     hookFlyout();
     window.__theamesApplyTheme();
+    setTimeout(pollUpdatePrompt, 45 * 1000); // after Theames' first background check (30s after start)
   }
 
   boot();

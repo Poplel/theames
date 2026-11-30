@@ -1,11 +1,12 @@
 //! Uninstalling Theames: put the computer back the way it was before Theames. Installed themes are
 //! kept. Reached from the panel's "Uninstall Theames" button or `--uninstall`.
 //! - macOS (`open Theames.app --args --uninstall`, through LaunchServices so macOS counts the icon
-//!   change as Theames' own): Teams' own icon, no login item, no session debug port.
+//!   change as Theames' own): Teams' own icon, no login item, no session variable.
 //! - Windows (`Theames.exe --uninstall`, also what Settings → Apps runs): unpinned from the taskbar,
 //!   no shortcuts or generated icons, no Installed-apps entry, and Theames.exe itself is removed
 //!   once it has exited.
-//! Both: no Theames settings or log. A running Theames is stopped first.
+//! Both: no Theames extension (Teams drops it the next time it starts), settings or log. A running
+//! Theames is stopped first.
 
 use anyhow::Result;
 
@@ -41,7 +42,9 @@ pub fn cleanup() -> Result<()> {
         crate::winshell::remove_uninstall_entry();
     }
 
+    crate::extension::remove();
     let dir = config::base_dir();
+    crate::trust::remove_all(&dir);
     for f in ["config.json", "teams-icon.png", "teams-icon.icns", "theames.pid", "theames.log", "theames.lock"] {
         let _ = std::fs::remove_file(dir.join(f));
     }

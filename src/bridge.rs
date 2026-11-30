@@ -109,21 +109,31 @@ pub async fn handle(shared: &Arc<Shared>, action: &str, payload: Value) -> Resul
             cfg.save()?;
             Ok((json!({ "ok": true }), Reinject::Apply))
         }
-        // Settings: the updates toggle + status.
+        // Settings: the "check automatically" toggle, status, and what's available to install.
         "getUpdates" => Ok((crate::update::status_json(shared).await, Reinject::None)),
-        "setAutoUpdate" => {
-            let on = payload["on"].as_bool().ok_or_else(|| anyhow!("setAutoUpdate: missing on"))?;
+        "setAutoCheck" | "setAutoUpdate" => {
+            let on = payload["on"].as_bool().ok_or_else(|| anyhow!("setAutoCheck: missing on"))?;
             {
                 let mut cfg = shared.config.lock().await;
-                cfg.auto_update = on;
+                cfg.auto_check = on;
                 cfg.save()?;
             }
             if on {
-                tokio::spawn(crate::update::check(shared.clone(), false));
+                tokio::spawn(crate::update::check(shared.clone()));
             }
             Ok((crate::update::status_json(shared).await, Reinject::None))
         }
-        // payload: { file, on } - one theme's own "Update automatically" toggle
+        // payload: { which: "all" | "app" | <theme file> } - only ever on the user's click
+        "installUpdates" => {
+            let which = match payload["which"].as_str() {
+                None | Some("all") => crate::update::Which::All,
+                Some(id) => crate::update::Which::One(id.to_string()),
+            };
+            tokio::spawn(crate::update::install_updates(shared.clone(), which));
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            Ok((crate::update::status_json(shared).await, Reinject::None))
+        }
+        // payload: { file, on } - one theme's own "Check for updates" toggle
         "setThemeAutoUpdate" => {
             let file = payload["file"].as_str().ok_or_else(|| anyhow!("setThemeAutoUpdate: missing file"))?.to_string();
             let on = payload["on"].as_bool().ok_or_else(|| anyhow!("setThemeAutoUpdate: missing on"))?;
@@ -136,14 +146,36 @@ pub async fn handle(shared: &Arc<Shared>, action: &str, payload: Value) -> Resul
                 cfg.save()?;
             }
             if on {
-                tokio::spawn(crate::update::check(shared.clone(), false));
+                tokio::spawn(crate::update::check(shared.clone()));
             }
             Ok((json!({ "ok": true }), Reinject::None))
         }
         "checkUpdates" => {
-            tokio::spawn(crate::update::check(shared.clone(), true));
+            tokio::spawn(crate::update::check(shared.clone()));
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             Ok((crate::update::status_json(shared).await, Reinject::None))
+        }
+        // payload: { file } - ask the user, in a native Theames dialog, to trust this file as it is now
+        "trustTheme" => {
+            let file = payload["file"].as_str().ok_or_else(|| anyhow!("trustTheme: missing file"))?.to_string();
+            if file.contains(['/', '\\']) || !file.to_lowercase().ends_with(".theame") {
+                return Err(anyhow!("trustTheme: bad file name"));
+            }
+            let t = Theame::open_unverified(&shared.themes_dir.join(&file))?;
+            let (name, version, sha, state) = (t.manifest.name.clone(), t.manifest.version.clone(), t.sha256(), t.trust_state()?);
+            if state == crate::trust::State::Trusted {
+                return Ok((json!({ "trusted": true }), Reinject::None));
+            }
+            let ok = tokio::task::spawn_blocking(move || crate::confirm_trust(&name, &version, &file, &sha, state == crate::trust::State::Changed).then_some((file, sha)))
+                .await?;
+            match ok {
+                Some((file, sha)) => {
+                    crate::trust::trust(&file, &sha)?;
+                    println!("[theames] the user trusted {file} ({sha})");
+                    Ok((json!({ "trusted": true }), Reinject::Apply))
+                }
+                None => Ok((json!({ "trusted": false }), Reinject::None)),
+            }
         }
         "openFolder" => {
             open_folder(&shared.themes_dir);
@@ -158,8 +190,10 @@ async fn list(shared: &Arc<Shared>) -> Value {
     let cfg = shared.config.lock().await;
     let mut themes = Vec::new();
     for file in theame::list(&shared.themes_dir) {
-        match Theame::open(&shared.themes_dir.join(&file)) {
+        // unverified: this only describes the file and its trust state; nothing from it is applied here
+        match Theame::open_unverified(&shared.themes_dir.join(&file)) {
             Ok(t) => {
+                let trust = t.trust_state().unwrap_or(crate::trust::State::New);
                 let values = t.variable_values(cfg.variables.get(&file));
                 let variables: Vec<Value> = t
                     .manifest
@@ -188,13 +222,15 @@ async fn list(shared: &Arc<Shared>) -> Value {
                     "chats": t.manifest.chats.iter().map(|c| &c.name).collect::<Vec<_>>(),
                     "hasIcon": t.manifest.icon.is_some(),
                     "autoUpdate": !cfg.theme_updates_off.iter().any(|f| f.eq_ignore_ascii_case(&file)),
+                    "trust": trust,
+                    "sha256": t.sha256(),
                     "variables": variables,
                 }));
             }
             Err(e) => eprintln!("[theames] {e}"),
         }
     }
-    json!({ "themes": themes, "selection": cfg.selection, "theamesIcon": theames_icon_available() })
+    json!({ "themes": themes, "selection": cfg.selection, "theamesIcon": theames_icon_available(), "version": env!("CARGO_PKG_VERSION") })
 }
 
 fn open_folder(dir: &PathBuf) {

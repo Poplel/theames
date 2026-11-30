@@ -1,24 +1,31 @@
-//! Updates: Theames itself and the installed themes, from the places the website already publishes.
+//! Updates: Theames itself and the installed themes.
 //!
-//! - Theames: `https://theames.poplel.xyz/downloads/SHA256SUMS.txt` lists the release files
-//!   (`Theames-<version>-macOS.dmg`, `Theames-<version>-Windows-x64.zip`) with their SHA-256. A newer
-//!   version is downloaded, checked against that hash (and on macOS, against the running app's code
-//!   signing team), put in place of the running copy, and started; the new copy takes over from
-//!   this one (see `instance`) and re-attaches to the running Teams.
+//! The SHA-256 of every file Theames will install comes from a separate hashes server
+//! (`https://hashes.pophosting.xyz/theames/`), never from the server the file is downloaded from,
+//! so someone who takes over a download server can't get a file installed on their own.
+//!
+//! - Theames: `<hashes>/SHA256SUMS.txt` lists the release files (`Theames-<version>-macOS.dmg`,
+//!   `Theames-<version>-Windows-x64.zip`) with their SHA-256. A newer version is downloaded from
+//!   `https://theames.poplel.xyz/downloads/`, checked against that hash (and on macOS, against the
+//!   running app's code signing team), put in place of the running copy, and started; the new copy
+//!   takes over from this one (see `instance`) and re-attaches to the running Teams.
 //! - Themes: the marketplace folder lists the `.theame` files; each one's manifest has its version.
-//!   An installed theme with a newer copy there is replaced and re-applied live, no restart. A
-//!   marketplace theme whose manifest `replaces` an installed one (e.g. Games replacing Battleship)
-//!   is installed in its place, and the user's choices move across.
+//!   `<hashes>/themes/SHA256SUMS.txt` lists the hash of each marketplace file; a file that isn't
+//!   listed, or doesn't match, is never offered. An installed theme with a newer copy is replaced
+//!   and re-applied live, no restart. A marketplace theme whose manifest `replaces` an installed
+//!   one (e.g. Games replacing Battleship) is installed in its place, and the user's choices move across.
 //!
-//! Runs a little after start and then every few hours. Theames updates itself while `auto_update`
-//! is on (the panel's Settings toggle); each theme has its own toggle (off = listed in
-//! `theme_updates_off`), and a theme with it off is never replaced or touched. The panel's
-//! "Check now" also updates Theames itself, toggle or not. `THEAMES_UPDATE_URL` and
-//! `THEAMES_MARKET_URL` point it somewhere else for testing.
+//! Checking and installing are separate. A check (a little after start and then every few hours
+//! while `auto_check` is on, or the panel's "Check now") only finds out what's newer and keeps it
+//! ready; nothing on disk changes. Teams then shows an "Updates available" prompt, and an update is
+//! installed only when the user picks Update (one item or all). Each theme has its own toggle
+//! (off = listed in `theme_updates_off`): a theme with it off is never offered or touched.
+//! `THEAMES_UPDATE_URL`, `THEAMES_MARKET_URL` and `THEAMES_HASHES_URL` point it somewhere else for testing.
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +38,8 @@ use crate::theame::{self, Theame};
 
 const SITE: &str = "https://theames.poplel.xyz/downloads/";
 const MARKET: &str = "https://media.pophosting.xyz/assets/Theames/Themes/";
+/// Where the SHA-256 lists live: a different server from both of the above.
+const HASHES: &str = "https://hashes.pophosting.xyz/theames/";
 const FIRST_CHECK: Duration = Duration::from_secs(30);
 const EVERY: Duration = Duration::from_secs(6 * 3600);
 const MAX_DOWNLOAD: u64 = 200 * 1024 * 1024;
@@ -48,11 +57,58 @@ pub fn restarted() -> bool {
 #[derive(Default, Clone)]
 pub struct Status {
     pub checking: bool,
+    pub installing: bool,
     /// Unix seconds of the last finished check.
     pub last_check: Option<u64>,
     pub message: String,
-    /// Set when the last check failed.
+    /// Set when the last check or install failed.
     pub error: bool,
+}
+
+/// An update the last check found, waiting for the user to install it.
+#[derive(Clone, serde::Serialize)]
+pub struct Offer {
+    /// "app" for Theames itself, else the installed theme file it updates (or the new file).
+    pub id: String,
+    pub name: String,
+    /// Installed version ("" for a theme that replaces another one).
+    pub from: String,
+    pub to: String,
+    /// Installed theme files this one takes over from (e.g. Games replacing Battleship).
+    pub replaces: Vec<String>,
+}
+
+/// What the last check found, kept until it's installed or a newer check replaces it. Themes keep
+/// the exact bytes that were checked, so what gets installed is what was offered.
+#[derive(Default)]
+struct Pending {
+    app: Option<(String, String, String)>,
+    themes: Vec<ThemeStep>,
+}
+static PENDING: std::sync::Mutex<Pending> = std::sync::Mutex::new(Pending { app: None, themes: Vec::new() });
+
+fn offers() -> Vec<Offer> {
+    let p = PENDING.lock().unwrap();
+    let mut out = Vec::new();
+    if let Some((ver, _, _)) = &p.app {
+        out.push(Offer { id: "app".into(), name: "Theames".into(), from: env!("CARGO_PKG_VERSION").into(), to: ver.clone(), replaces: Vec::new() });
+    }
+    for t in &p.themes {
+        out.push(Offer {
+            id: t.file.clone(),
+            name: t.theame.manifest.name.clone(),
+            from: t.installed_version.clone(),
+            to: t.theame.manifest.version.clone(),
+            replaces: t.replaces.clone(),
+        });
+    }
+    out
+}
+
+/// Which pending updates to install: "all", "app", or a theme's `Offer::id`.
+pub enum Which {
+    All,
+    One(String),
 }
 
 fn site() -> String {
@@ -60,6 +116,9 @@ fn site() -> String {
 }
 fn market() -> String {
     std::env::var("THEAMES_MARKET_URL").unwrap_or_else(|_| MARKET.to_string())
+}
+fn hashes() -> String {
+    std::env::var("THEAMES_HASHES_URL").unwrap_or_else(|_| HASHES.to_string())
 }
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -79,11 +138,13 @@ pub fn startup() {
     let _ = std::fs::remove_dir_all(config::base_dir().join("updates"));
 }
 
-/// The background schedule. Never returns.
+/// The background schedule: checks (never installs) while `auto_check` is on. Never returns.
 pub async fn run(shared: Arc<Shared>) {
     tokio::time::sleep(FIRST_CHECK).await;
     loop {
-        check(shared.clone(), false).await;
+        if shared.config.lock().await.auto_check {
+            check(shared.clone()).await;
+        }
         tokio::time::sleep(EVERY).await;
     }
 }
@@ -92,71 +153,136 @@ pub async fn run(shared: Arc<Shared>) {
 pub async fn status_json(shared: &Arc<Shared>) -> Value {
     let st = shared.update.lock().await.clone();
     json!({
-        "auto": shared.config.lock().await.auto_update,
+        "auto": shared.config.lock().await.auto_check,
         "version": env!("CARGO_PKG_VERSION"),
         "checking": st.checking,
+        "installing": st.installing,
+        "available": offers(),
         "lastCheck": st.last_check,
         "message": st.message,
         "error": st.error,
     })
 }
 
-/// Check for (and install) updates now: themes whose toggle is on, and Theames itself when its
-/// toggle is on or `manual` (the panel's "Check now"). Only one check runs at a time.
-pub async fn check(shared: Arc<Shared>, manual: bool) {
-    let app_too = manual || shared.config.lock().await.auto_update;
+/// Find out what's newer, for Theames and every theme whose toggle is on, and keep it ready for
+/// `install`. Changes nothing on disk. Only one check or install runs at a time.
+pub async fn check(shared: Arc<Shared>) {
     {
         let mut st = shared.update.lock().await;
-        if st.checking {
+        if st.checking || st.installing {
             return;
         }
         st.checking = true;
         st.message = "Checking for updates\u{2026}".into();
         st.error = false;
     }
-    let mut notes: Vec<String> = Vec::new();
-    let mut failed = false;
-
-    // Themes first: an app update restarts Theames.
-    match update_themes(&shared).await {
-        Ok(changed) => {
-            if !changed.is_empty() {
-                shared.reapply.notify_waiters();
-                notes.push(format!("Updated {}", changed.join(", ")));
+    let mut failed = Vec::new();
+    let dir = shared.themes_dir.clone();
+    let off = shared.config.lock().await.theme_updates_off.clone();
+    let (base, sums_url) = (market(), join_url(&hashes(), "themes/SHA256SUMS.txt"));
+    let themes = tokio::task::spawn_blocking(move || {
+        let sums = parse_sums(&get_text(&sums_url).context("theme hashes")?);
+        plan_themes(&dir, &base, &off, &sums)
+    })
+    .await
+    .unwrap_or_else(|e| Err(anyhow!("{e}")));
+    let app = tokio::task::spawn_blocking(find_app_update).await.unwrap_or_else(|e| Err(anyhow!("{e}")));
+    {
+        let mut p = PENDING.lock().unwrap();
+        match themes {
+            Ok(steps) => p.themes = steps,
+            Err(e) => {
+                eprintln!("[theames] theme update check failed: {e:#}");
+                failed.push("Couldn't check the themes".to_string());
             }
         }
-        Err(e) => {
-            eprintln!("[theames] theme update check failed: {e:#}");
-            notes.push("Couldn't check the themes".into());
-            failed = true;
-        }
-    }
-    let app = if app_too { tokio::task::spawn_blocking(update_app).await.unwrap_or_else(|e| Err(anyhow!("{e}"))) } else { Ok(None) };
-    match app {
-        Ok(Some(v)) => {
-            println!("[theames] installed Theames {v}; restarting");
-            set(&shared, format!("Installed Theames {v}. Restarting\u{2026}"), false).await;
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            match restart() {
-                Ok(()) => std::process::exit(0),
-                Err(e) => {
-                    eprintln!("[theames] restart after update failed: {e:#}");
-                    notes.push(format!("Theames {v} is installed and starts next time"));
-                }
+        match app {
+            Ok(a) => p.app = a,
+            Err(e) => {
+                eprintln!("[theames] app update check failed: {e:#}");
+                failed.push(format!("Couldn't check for a new Theames: {e}"));
             }
         }
-        Ok(None) => {}
-        Err(e) => {
-            eprintln!("[theames] app update failed: {e:#}");
-            notes.push(format!("Couldn't update Theames: {e}"));
-            failed = true;
-        }
     }
-    let msg = if notes.is_empty() { "Everything is up to date".to_string() } else { notes.join(". ") };
-    println!("[theames] update check: {msg}");
+    let found = offers();
+    let msg = if !failed.is_empty() {
+        failed.join(". ")
+    } else if found.is_empty() {
+        "Everything is up to date".to_string()
+    } else {
+        format!("{} update{} available", found.len(), if found.len() == 1 { "" } else { "s" })
+    };
+    println!("[theames] update check: {msg}{}", found.iter().map(|o| format!(" [{} {} -> {}]", o.name, o.from, o.to)).collect::<String>());
     let mut st = shared.update.lock().await;
     st.checking = false;
     st.last_check = Some(now());
+    st.message = msg;
+    st.error = !failed.is_empty();
+}
+
+/// Install what the user picked from the last check's offers. Themes are applied live; a new
+/// Theames is downloaded, checked against its published SHA-256 (and signing team on macOS),
+/// put in place, and restarted.
+pub async fn install_updates(shared: Arc<Shared>, which: Which) {
+    {
+        let mut st = shared.update.lock().await;
+        if st.checking || st.installing {
+            return;
+        }
+        st.installing = true;
+        st.message = "Installing\u{2026}".into();
+        st.error = false;
+    }
+    let wants = |id: &str| match &which { Which::All => true, Which::One(x) => x.eq_ignore_ascii_case(id) };
+    let (steps, app) = {
+        let mut p = PENDING.lock().unwrap();
+        let (take, keep): (Vec<ThemeStep>, Vec<ThemeStep>) = std::mem::take(&mut p.themes).into_iter().partition(|t| wants(&t.file));
+        p.themes = keep;
+        let app = if wants("app") { p.app.take() } else { None };
+        (take, app)
+    };
+    let mut notes = Vec::new();
+    let mut failed = false;
+    if !steps.is_empty() {
+        match apply_theme_steps(&shared, steps).await {
+            Ok(changed) => {
+                shared.reapply.notify_waiters();
+                notes.push(format!("Updated {}", changed.join(", ")));
+            }
+            Err(e) => {
+                eprintln!("[theames] theme update failed: {e:#}");
+                notes.push(format!("Couldn't update the themes: {e}"));
+                failed = true;
+            }
+        }
+    }
+    if let Some((ver, file, hash)) = app {
+        let (v2, f2, h2) = (ver.clone(), file.clone(), hash.clone());
+        match tokio::task::spawn_blocking(move || install_app(&v2, &f2, &h2)).await.unwrap_or_else(|e| Err(anyhow!("{e}"))) {
+            Ok(()) => {
+                println!("[theames] installed Theames {ver}; restarting");
+                set(&shared, format!("Installed Theames {ver}. Restarting\u{2026}"), false).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                match restart() {
+                    Ok(()) => std::process::exit(0),
+                    Err(e) => {
+                        eprintln!("[theames] restart after update failed: {e:#}");
+                        notes.push(format!("Theames {ver} is installed and starts next time"));
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("[theames] app update failed: {e:#}");
+                notes.push(format!("Couldn't update Theames: {e}"));
+                failed = true;
+                PENDING.lock().unwrap().app = Some((ver, file, hash)); // still on offer
+            }
+        }
+    }
+    let msg = if notes.is_empty() { "Nothing to install".to_string() } else { notes.join(". ") };
+    println!("[theames] update install: {msg}");
+    let mut st = shared.update.lock().await;
+    st.installing = false;
     st.message = msg;
     st.error = failed;
 }
@@ -191,6 +317,19 @@ fn get_text(url: &str) -> Result<String> {
 }
 fn sha256_hex(data: &[u8]) -> String {
     Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+/// A `shasum -a 256` listing: file name -> lowercase hex hash. Malformed lines are skipped.
+fn parse_sums(text: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for line in text.lines() {
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let (Some(hash), Some(file)) = (parts.next(), parts.next()) else { continue };
+        let file = file.trim().trim_start_matches('*');
+        if hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) && !file.is_empty() {
+            out.insert(file.to_string(), hash.to_ascii_lowercase());
+        }
+    }
+    out
 }
 /// Resolve `href` from a listing at `base`.
 fn join_url(base: &str, href: &str) -> String {
@@ -246,16 +385,8 @@ fn listed_theames(html: &str, base: &str) -> Vec<(String, String)> {
 
 // ---- themes --------------------------------------------------------------------------------
 
-/// Bring installed themes up to date. Returns the names of the themes that changed.
-async fn update_themes(shared: &Arc<Shared>) -> Result<Vec<String>> {
-    let dir = shared.themes_dir.clone();
-    let base = market();
-    let off = shared.config.lock().await.theme_updates_off.clone();
-    // the network part runs off the async threads
-    let plan = tokio::task::spawn_blocking(move || plan_themes(&dir, &base, &off)).await??;
-    if plan.is_empty() {
-        return Ok(Vec::new());
-    }
+/// Install checked theme updates. Returns a description of each theme that changed.
+async fn apply_theme_steps(shared: &Arc<Shared>, plan: Vec<ThemeStep>) -> Result<Vec<String>> {
     let mut cfg = shared.config.lock().await;
     let mut changed = Vec::new();
     for step in plan {
@@ -263,9 +394,12 @@ async fn update_themes(shared: &Arc<Shared>) -> Result<Vec<String>> {
         let tmp = shared.themes_dir.join(format!(".{}.download", step.file));
         std::fs::write(&tmp, &step.data)?;
         std::fs::rename(&tmp, &path)?;
+        // the user approved this update and its hash matched the hashes server: trust exactly these bytes
+        crate::trust::trust(&step.file, &sha256_hex(&step.data))?;
         for old in &step.replaces {
             migrate_choices(&mut cfg, old, &step.theame);
             let _ = std::fs::remove_file(shared.themes_dir.join(old));
+            let _ = crate::trust::forget(old);
         }
         let what = if step.replaces.is_empty() {
             format!("{} to {}", step.theame.manifest.name, step.theame.manifest.version)
@@ -283,15 +417,19 @@ struct ThemeStep {
     file: String,
     data: Vec<u8>,
     theame: Theame,
+    /// version of the installed copy ("" when this is a new file replacing another theme)
+    installed_version: String,
     /// installed files this one takes over from
     replaces: Vec<String>,
 }
 
-fn plan_themes(dir: &Path, base: &str, off: &[String]) -> Result<Vec<ThemeStep>> {
+/// What's newer on the marketplace than what's installed. Only files whose SHA-256 matches the
+/// hashes server's list (`sums`) are considered.
+fn plan_themes(dir: &Path, base: &str, off: &[String], sums: &HashMap<String, String>) -> Result<Vec<ThemeStep>> {
     let installed: Vec<(String, Theame)> = theame::list(dir)
         .into_iter()
         .filter(|f| !off.iter().any(|o| o.eq_ignore_ascii_case(f)))      // toggled off: leave alone
-        .filter_map(|f| Theame::open(&dir.join(&f)).ok().map(|t| (f, t)))
+        .filter_map(|f| Theame::open_unverified(&dir.join(&f)).ok().map(|t| (f, t)))   // versions only
         .collect();
     if installed.is_empty() {
         return Ok(Vec::new());
@@ -303,6 +441,11 @@ fn plan_themes(dir: &Path, base: &str, off: &[String]) -> Result<Vec<ThemeStep>>
             Ok(d) => d,
             Err(e) => { eprintln!("[theames] {file}: {e:#}"); continue; }
         };
+        match sums.get(&file) {
+            Some(h) if *h == sha256_hex(&data) => {}
+            Some(_) => { eprintln!("[theames] {file}: doesn't match its published hash; not offered"); continue; }
+            None => { eprintln!("[theames] {file}: no published hash; not offered"); continue; }
+        }
         let remote = match Theame::from_bytes(file.clone(), data.clone()) {
             Ok(t) => t,
             Err(e) => { eprintln!("[theames] {file}: {e:#}"); continue; }
@@ -320,7 +463,8 @@ fn plan_themes(dir: &Path, base: &str, off: &[String]) -> Result<Vec<ThemeStep>>
             None => !replaces.is_empty(),
         };
         if update {
-            steps.push(ThemeStep { file: mine.map(|(f, _)| f.clone()).unwrap_or(file), data, theame: remote, replaces });
+            let installed_version = mine.map(|(_, t)| t.manifest.version.clone()).unwrap_or_default();
+            steps.push(ThemeStep { file: mine.map(|(f, _)| f.clone()).unwrap_or(file), data, theame: remote, installed_version, replaces });
         }
     }
     Ok(steps)
@@ -388,34 +532,40 @@ fn latest_release(sums: &str) -> Option<(String, String, String)> {
     best
 }
 
-/// Install a newer Theames if there is one. Some(version) when it did (restart to run it).
+/// A newer Theames release, if there is one: (version, file, sha256). Downloads only the checksum list.
 #[cfg(any(target_os = "macos", windows))]
-fn update_app() -> Result<Option<String>> {
+fn find_app_update() -> Result<Option<(String, String, String)>> {
     #[cfg(target_os = "macos")]
     if !crate::dock::in_bundle() {
         return Ok(None); // a development build (cargo run): nothing to replace
     }
+    let sums = get_text(&join_url(&hashes(), "SHA256SUMS.txt"))?;
+    Ok(latest_release(&sums).filter(|(ver, _, _)| newer(ver, env!("CARGO_PKG_VERSION"))))
+}
+#[cfg(not(any(target_os = "macos", windows)))]
+fn find_app_update() -> Result<Option<(String, String, String)>> {
+    Ok(None)
+}
+
+/// Download, verify and put in place a release `find_app_update` found (restart to run it).
+#[cfg(any(target_os = "macos", windows))]
+fn install_app(ver: &str, file: &str, hash: &str) -> Result<()> {
     let base = site();
-    let sums = get_text(&join_url(&base, "SHA256SUMS.txt"))?;
-    let Some((ver, file, hash)) = latest_release(&sums) else { return Ok(None) };
-    if !newer(&ver, env!("CARGO_PKG_VERSION")) {
-        return Ok(None);
-    }
-    println!("[theames] Theames {ver} is available; downloading {file}");
-    let data = get_bytes(&join_url(&base, &file))?;
+    println!("[theames] installing Theames {ver}; downloading {file}");
+    let data = get_bytes(&join_url(&base, file))?;
     if sha256_hex(&data) != hash {
         bail!("the download of {file} doesn't match its published checksum");
     }
     let work = config::base_dir().join("updates");
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work)?;
-    install(&work, &file, &data)?;
+    install(&work, file, &data)?;
     let _ = std::fs::remove_dir_all(&work);
-    Ok(Some(ver))
+    Ok(())
 }
 #[cfg(not(any(target_os = "macos", windows)))]
-fn update_app() -> Result<Option<String>> {
-    Ok(None)
+fn install_app(_ver: &str, _file: &str, _hash: &str) -> Result<()> {
+    bail!("not supported here")
 }
 
 #[cfg(target_os = "macos")]
@@ -545,13 +695,15 @@ mod tests {
         assert_eq!(l[2].0, "Split View.theame");
     }
     /// Needs a folder listing at THEAMES_TEST_MARKET (e.g. `python3 -m http.server` in a folder of
-    /// .theame files) and THEAMES_TEST_THEMES = a themes folder to update. Run with --ignored.
+    /// .theame files), THEAMES_TEST_HASHES (serving themes/SHA256SUMS.txt for them) and
+    /// THEAMES_TEST_THEMES = a themes folder to update. Run with --ignored.
     #[test]
     #[ignore]
     fn themes_from_a_market() {
         let market = std::env::var("THEAMES_TEST_MARKET").unwrap();
         let dir = PathBuf::from(std::env::var("THEAMES_TEST_THEMES").unwrap());
-        let plan = plan_themes(&dir, &market, &["Terminal.theame".to_string()]).unwrap();
+        let sums = parse_sums(&get_text(&join_url(&std::env::var("THEAMES_TEST_HASHES").unwrap(), "themes/SHA256SUMS.txt")).unwrap());
+        let plan = plan_themes(&dir, &market, &["Terminal.theame".to_string()], &sums).unwrap();
         let mut cfg = Config::default();
         cfg.selection.mods = vec!["Battleship.theame::Battleship".into(), "Aurora.theame::Aurora Glow (animated)".into()];
         cfg.variables.entry("Battleship.theame".into()).or_default().insert("x".into(), "1".into());
@@ -588,6 +740,16 @@ mod tests {
         let ok = std::process::Command::new("codesign").args(["--verify", "--deep", "--strict"]).arg(&bundle).status().unwrap();
         assert!(ok.success());
         assert!(!bundle.parent().unwrap().join(".Theames-old.app").exists());
+    }
+
+    #[test]
+    fn sum_lists() {
+        let a = "a".repeat(64);
+        let s = format!("{a}  Aurora.theame\n{}  *Split View.theame\nnot a hash  X.theame\n{}  Short.theame\n", "B".repeat(64), "c".repeat(10));
+        let m = parse_sums(&s);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m["Aurora.theame"], a);
+        assert_eq!(m["Split View.theame"], "b".repeat(64));
     }
 
     #[cfg(any(target_os = "macos", windows))]

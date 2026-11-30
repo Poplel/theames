@@ -10,6 +10,8 @@ use std::path::PathBuf;
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// The WebView2 debug port Theames 1.x used. Theames 2 never opens it: it's only watched, so a
+    /// Teams that has it open gets restarted without it.
     pub debug_port: u16,
     pub mac: MacConfig,
     pub windows: WindowsConfig,
@@ -28,12 +30,15 @@ pub struct Config {
     pub welcomed: bool,
     /// Windows: Theames tried pinning its shortcut to the taskbar once (never again, so an unpin sticks).
     pub pin_attempted: bool,
-    /// Install new versions of Theames itself automatically (the Settings toggle).
-    #[serde(default = "yes")]
-    pub auto_update: bool,
-    /// Theme files whose own "Update automatically" toggle is off. Every other theme updates
-    /// itself from the marketplace.
+    /// Check for new versions of Theames and the themes in the background (the Settings toggle).
+    /// Checking never installs anything: updates wait for the user to choose Update in Teams.
+    /// (Saved as `auto_update` by older versions, when it meant installing automatically.)
+    #[serde(default = "yes", alias = "auto_update")]
+    pub auto_check: bool,
+    /// Theme files whose own "Check for updates" toggle is off: never offered an update.
     pub theme_updates_off: Vec<String>,
+    /// Local port of the encrypted extension channel (0 = pick one; saved once picked).
+    pub channel_port: u16,
 }
 
 fn yes() -> bool {
@@ -89,8 +94,9 @@ impl Default for Config {
             login_item_path: None,
             welcomed: false,
             pin_attempted: false,
-            auto_update: true,
+            auto_check: true,
             theme_updates_off: Vec::new(),
+            channel_port: 0,
         }
     }
 }

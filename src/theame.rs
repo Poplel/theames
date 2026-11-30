@@ -105,7 +105,17 @@ pub struct Theame {
 }
 
 impl Theame {
+    /// Open an installed theme to use it: fails unless the file is the version the user trusted
+    /// (see `trust`).
     pub fn open(path: &Path) -> Result<Theame> {
+        let t = Theame::open_unverified(path)?;
+        crate::trust::verify(&t.file, &t.data)?;
+        Ok(t)
+    }
+
+    /// Read a theme file without the trust check: only for showing what it is (name, version,
+    /// parts) and whether it's trusted, never for applying anything from it.
+    pub fn open_unverified(path: &Path) -> Result<Theame> {
         let file = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -113,6 +123,15 @@ impl Theame {
             .to_string();
         let data = std::fs::read(path)?;
         Theame::from_bytes(file, data)
+    }
+
+    /// The trust state of this file's bytes.
+    pub fn trust_state(&self) -> Result<crate::trust::State> {
+        crate::trust::state(&self.file, &self.data)
+    }
+
+    pub fn sha256(&self) -> String {
+        crate::trust::sha256_hex(&self.data)
     }
 
     /// A `.theame` that isn't (yet) on disk, e.g. just downloaded.

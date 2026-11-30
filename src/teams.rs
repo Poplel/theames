@@ -1,18 +1,29 @@
-//! Launching/attaching Teams and finding its CDP endpoint.
+//! Launching Teams with the Theames extension.
 //!
-//! The new Teams renders in a Microsoft Edge WebView2 helper, so the host
-//! `--remote-debugging-port` flag does nothing. The working mechanism is the
-//! WebView2 env var `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`, which must be set
-//! in the environment the app launches with.
+//! The new Teams renders in a Microsoft Edge WebView2, which takes extra browser arguments from
+//! the `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` environment variable of the app it starts with.
+//! Theames uses it to load its extension (see `extension`) and nothing else: Teams never gets a
+//! debug port from Theames 2. A Teams that has one anyway (started by Theames 1.x) is restarted
+//! without it.
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, Result};
 use serde_json::Value;
-use std::time::{Duration, Instant};
 
 use crate::config::Config;
 
-pub fn browser_arg_env(port: u16) -> String {
-    format!("--remote-debugging-port={port}")
+/// The WebView2 arguments Teams starts with: the Theames extension only.
+pub fn browser_arg_env() -> String {
+    let args = crate::extension::browser_args();
+    if dev_debug_port() {
+        return format!("{args} --remote-debugging-port=9222");
+    }
+    args
+}
+
+/// Development builds only (never a release): `THEAMES_DEV_DEBUG_PORT=1` also opens a debug port,
+/// to look inside Teams while working on Theames, and stops Theames restarting Teams over it.
+pub fn dev_debug_port() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("THEAMES_DEV_DEBUG_PORT").is_some()
 }
 
 /// GET a DevTools HTTP endpoint (blocking).
@@ -22,8 +33,8 @@ fn http_get(port: u16, path: &str) -> Result<String> {
     Ok(body)
 }
 
-/// The browser-level WebSocket URL, if the debug port is answering.
-pub fn browser_ws_url(port: u16) -> Result<String> {
+/// The browser-level WebSocket URL, if a debug port is answering (only used to spot one).
+fn browser_ws_url(port: u16) -> Result<String> {
     let body = http_get(port, "/json/version")?;
     let v: Value = serde_json::from_str(&body)?;
     v.get("webSocketDebuggerUrl")
@@ -32,9 +43,44 @@ pub fn browser_ws_url(port: u16) -> Result<String> {
         .ok_or_else(|| anyhow!("no webSocketDebuggerUrl in /json/version"))
 }
 
-/// Is Teams already exposing a usable CDP port?
-pub fn port_is_up(port: u16) -> bool {
+/// Is a WebView2 debug port open (Teams started by Theames 1.x, or by hand)? Theames 2 closes it.
+pub fn debug_port_open(port: u16) -> bool {
     browser_ws_url(port).is_ok()
+}
+
+/// Is Teams running?
+pub fn is_running(config: &Config) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("pgrep").args(["-x", &config.mac.process_name]).stdout(std::process::Stdio::null())
+            .status().map(|s| s.success()).unwrap_or(false)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_teams_running(config)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = config;
+        false
+    }
+}
+
+/// Start Teams with the extension (it isn't running).
+pub fn launch(config: &Config) -> Result<()> {
+    spawn_teams(config)
+}
+
+/// Quit Teams and start it again with the extension (and no debug port).
+pub fn restart(config: &Config) -> Result<()> {
+    kill_teams(config);
+    spawn_teams(config)
+}
+
+/// Windows: Theames is what the taskbar button starts, so bring an already running Teams forward.
+#[cfg(target_os = "windows")]
+pub fn bring_forward(config: &Config) {
+    show_teams(config);
 }
 
 #[cfg(target_os = "macos")]
@@ -106,7 +152,7 @@ fn show_teams(config: &Config) {
     match resolve_windows_teams(config) {
         Ok(exe) => {
             let _ = std::process::Command::new(exe)
-                .env("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", browser_arg_env(config.debug_port))
+                .env("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", browser_arg_env())
                 .spawn();
         }
         Err(e) => eprintln!("[theames] couldn't bring Teams to the front: {e}"),
@@ -117,7 +163,7 @@ fn show_teams(config: &Config) {
 fn spawn_teams(config: &Config) -> Result<()> {
     let env = format!(
         "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS={}",
-        browser_arg_env(config.debug_port)
+        browser_arg_env()
     );
     std::process::Command::new("open")
         .arg("-a")
@@ -134,7 +180,7 @@ fn spawn_teams(config: &Config) -> Result<()> {
     std::process::Command::new(exe)
         .env(
             "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-            browser_arg_env(config.debug_port),
+            browser_arg_env(),
         )
         .spawn()?;
     Ok(())
@@ -180,46 +226,6 @@ fn resolve_windows_teams(config: &Config) -> Result<std::path::PathBuf> {
         .ok_or_else(|| anyhow!("could not find Teams under {}", windows_apps.display()))
 }
 
-/// Ensure Teams is running with the debug port and return its browser WS URL.
-/// If Teams is already exposing the port, attach to it; otherwise (re)launch it
-/// with the WebView2 debug env var and poll until the port answers.
-pub async fn ensure_running(config: &Config) -> Result<String> {
-    let port = config.debug_port;
-
-    if port_is_up(port) {
-        println!("[theames] Teams already on debug port {port}, attaching.");
-        // Windows: Theames is what the taskbar button starts, so show Teams (it may be in the tray).
-        // Not when Theames restarted itself after an update: nobody asked for Teams then.
-        #[cfg(target_os = "windows")]
-        if !crate::update::restarted() {
-            show_teams(config);
-        }
-        return browser_ws_url(port);
-    }
-
-    println!("[theames] launching Teams with debugging on port {port}...");
-    let cfg = config_clone(config);
-    tokio::task::spawn_blocking(move || {
-        // Kill any debug-less Teams so the relaunch picks up the env var.
-        kill_teams(&cfg);
-        spawn_teams(&cfg)
-    })
-    .await??;
-
-    // Poll for the port (blocking HTTP on a worker thread).
-    let deadline = Instant::now() + Duration::from_secs(45);
-    loop {
-        if tokio::task::spawn_blocking(move || port_is_up(port)).await? {
-            println!("[theames] debug port is up.");
-            return browser_ws_url(port);
-        }
-        if Instant::now() > deadline {
-            bail!("debug port {port} did not come up within 45s");
-        }
-        tokio::time::sleep(Duration::from_millis(400)).await;
-    }
-}
-
 /// Minimal clone of the fields the blocking launch needs.
 pub fn config_clone(config: &Config) -> Config {
     Config {
@@ -238,7 +244,8 @@ pub fn config_clone(config: &Config) -> Config {
         login_item_path: None,
         welcomed: false,
         pin_attempted: false,
-        auto_update: false,
+        auto_check: false,
         theme_updates_off: Vec::new(),
+        channel_port: 0,
     }
 }
