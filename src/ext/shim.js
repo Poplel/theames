@@ -48,7 +48,9 @@
       if (ev) {
         if (ev.uninstall) {
           try { window.__theamesCleanup && window.__theamesCleanup(); } catch (e) {}
-          ["theames-background", "theames-chats", "theames-transparency"].forEach(function (id) { var s = document.getElementById(id); if (s) s.remove(); });
+          ["theames-background", "theames-chats", "theames-transparency", "theames-update-prompt"].forEach(function (id) { var s = document.getElementById(id); if (s) s.remove(); });
+          ["__theamesOpenPanel", "__theamesClosePanel", "__theamesApplyTheme", "__theamesCleanup", "__theamesBootstrapped", "__theamesSend",
+           "__theamesOnResponse", "__theamesReq", "__theamesRunMod", "__theamesLoadMods", "__theamesCheckUpdatePrompt"].forEach(function (k) { try { delete window[k]; } catch (e) {} });
           return; // stop polling
         }
         if (lastVersion !== null && ev.version !== lastVersion && typeof window.__theamesApplyTheme === "function") window.__theamesApplyTheme();

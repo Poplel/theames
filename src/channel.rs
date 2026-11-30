@@ -73,7 +73,9 @@ pub struct Channel {
     server_pub_b64: String,
     token: Mutex<Option<[u8; 32]>>,
     sessions: Mutex<HashMap<String, Session>>,
-    /// Goes up whenever the theme changed; pages re-apply when they see a new value.
+    /// Changes whenever the theme changed; pages re-apply when they see a new value. It starts at
+    /// this process's start time (ms), so pages also re-apply after Theames restarts (an update,
+    /// or settings changed while it was stopped), not only on changes within one run.
     version: AtomicU64,
     uninstalling: AtomicBool,
     /// Unix seconds of the last message from the paired extension.
@@ -111,7 +113,7 @@ pub async fn start(shared: Arc<Shared>) -> Result<Arc<Channel>> {
         server_pub_b64,
         token: Mutex::new(Some(token)),
         sessions: Mutex::new(HashMap::new()),
-        version: AtomicU64::new(1),
+        version: AtomicU64::new(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(1)),
         uninstalling: AtomicBool::new(false),
         last_contact: AtomicU64::new(0),
         shared: shared.clone(),
