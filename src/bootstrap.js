@@ -164,6 +164,34 @@
     '[data-tid="slot-measurer"],[data-tid^="app-layout-area--"]{background:transparent!important;background-color:transparent!important}' +
     '[' + CLEAR_ATTR + ']{background:transparent!important;background-color:transparent!important}';
 
+  /** An opaque, neutral (grey), dark colour: what Teams paints its surfaces with in the dark theme. */
+  function isSurfaceColour(c) {
+    var m = /^rgba?\((\d+), (\d+), (\d+)(?:, ([\d.]+))?\)$/.exec(c || '');
+    if (!m) return false;
+    var r = +m[1], g = +m[2], b = +m[3], a = m[4] == null ? 1 : +m[4];
+    return a >= 0.5 && Math.max(r, g, b) - Math.min(r, g, b) <= 8 && Math.max(r, g, b) <= 70;
+  }
+  // Big elements only (a strip at least 30% of the window long, or 2% of its area), outside pop-ups
+  // and Theames' own UI, so a small dark badge or button never teaches a colour.
+  function isBig(el) {
+    var vw = window.innerWidth, vh = window.innerHeight, r = el.getBoundingClientRect();
+    if (!r.width || !r.height) return false;
+    return (r.width >= vw * 0.3 && r.height >= 24) || (r.height >= vh * 0.3 && r.width >= 24) || r.width * r.height >= vw * vh * 0.02;
+  }
+  /** Learn `c` from `el` if it's a surface colour on a big element. True when it was learned. */
+  function learnFrom(el, c) {
+    if (SURFACES[c] || !isSurfaceColour(c) || el.closest(KEEP_SELF) || !isBig(el)) return false;
+    SURFACES[c] = 1;
+    console.log('[theames] learned surface colour', c);
+    return true;
+  }
+  function learnSurfaces() {
+    var all = document.body ? document.body.getElementsByTagName('*') : [];
+    for (var i = 0; i < all.length && i < 20000; i++) {
+      if (!all[i].closest(KEEP)) learnFrom(all[i], getComputedStyle(all[i]).backgroundColor);
+    }
+  }
+
   function setTransparency(on) {
     var st = window.__theamesTransp;
     // Already on: keep the running sweep. Re-sweeping the whole page on every apply (each slider tick in the
@@ -171,6 +199,7 @@
     if (on && st && document.getElementById('theames-transparency')) return;
     if (st) {
       try { st.obs.disconnect(); } catch (e) {}
+      if (st.resweep) clearTimeout(st.resweep);
       document.removeEventListener('transitionend', st.onEnd, true);
       window.__theamesTransp = null;
     }
@@ -181,15 +210,23 @@
       [].forEach.call(document.querySelectorAll('[' + CLEAR_ATTR + ']'), function (n) { n.removeAttribute(CLEAR_ATTR); });
       return;
     }
+    // The browser extension (Teams on the web, where some surfaces use other greys than the desktop
+    // app): also learn the page's own surface colours, from the opaque, neutral, dark backgrounds of
+    // its big layout elements, before the CSS below clears any of them.
+    if (window.__theamesAdaptiveSurfaces) learnSurfaces();
     if (!style) { style = document.createElement('style'); style.id = 'theames-transparency'; }
     style.textContent = TRANSPARENCY_CSS;
     (document.head || document.documentElement).appendChild(style);
     // For theme CSS / mods that want to style differently over a see-through background.
     document.documentElement.setAttribute('data-theames-transparent', '');
 
+    // Adaptive (the extension): Teams on the web builds parts of the page late (the chat list, the app
+    // bar), so colours are also learned from every element the sweep meets, now and as Teams adds them.
+    var adaptive = !!window.__theamesAdaptiveSurfaces;
     function tag(el) {
       if (el.hasAttribute(CLEAR_ATTR) || el.matches(KEEP_SELF)) return;
-      if (SURFACES[getComputedStyle(el).backgroundColor]) el.setAttribute(CLEAR_ATTR, '');
+      var c = getComputedStyle(el).backgroundColor;
+      if (SURFACES[c] || (adaptive && learnFrom(el, c))) el.setAttribute(CLEAR_ATTR, '');
     }
     // Walks the subtree but skips KEEP subtrees entirely (one closest() for the root, then pruning).
     function sweep(root) {
@@ -216,6 +253,19 @@
       });
     });
     obs.observe(layout, { childList: true, subtree: true });
+    // Adaptive: surfaces can also turn grey without being added (Teams swaps classes as it finishes
+    // loading), so sweep the page again when idle: every 3 s for the first minute, then every 20 s.
+    var resweep = null;
+    if (adaptive) {
+      var started = Date.now();
+      var again = function () {
+        var idle = window.requestIdleCallback || function (f) { return setTimeout(f, 50); };
+        idle(function () { if (window.__theamesTransp && window.__theamesTransp.resweep === resweep) sweep(layout); });
+        resweep = setTimeout(again, Date.now() - started < 60000 ? 3000 : 20000);
+        if (window.__theamesTransp) window.__theamesTransp.resweep = resweep;
+      };
+      resweep = setTimeout(again, 1000);
+    }
     // Many Teams surfaces fade their background in (transition: all), so a fresh node can be swept before it
     // has reached its surface colour: check again when its background transition ends.
     var onEnd = function (e) {
@@ -223,7 +273,7 @@
       tag(e.target);
     };
     document.addEventListener('transitionend', onEnd, true);
-    window.__theamesTransp = { obs: obs, onEnd: onEnd };
+    window.__theamesTransp = { obs: obs, onEnd: onEnd, resweep: resweep };
   }
 
   function applyTheme(theme) {
@@ -254,8 +304,13 @@
     if (files.length && window.__theamesLoadMods) window.__theamesLoadMods(files);
   }
 
+  // Several changes in a row each fetch the theme; replies can arrive out of order, so only the
+  // newest fetch is applied (an older reply would briefly bring back what was just turned off).
+  var applySeq = 0;
   window.__theamesApplyTheme = function () {
-    return req('getTheme').then(applyTheme).catch(function (e) { console.error('[theames] applyTheme', e); });
+    var mine = ++applySeq;
+    return req('getTheme').then(function (theme) { if (mine === applySeq) applyTheme(theme); })
+      .catch(function (e) { console.error('[theames] applyTheme', e); });
   };
 
   // ---- UI -----------------------------------------------------------------
@@ -284,6 +339,8 @@
   }
 
   function openPanel() {
+    // The browser extension shows its own panel (its popup page) instead of this one.
+    if (typeof window.__theamesExternalPanel === 'function') { window.__theamesExternalPanel(); return; }
     closePanel();
     req('list')
       .then(function (data) { renderPanel(data); })
@@ -300,222 +357,200 @@
     setTimeout(closeFlyout, 0);
   }
 
-  // Colour pickers for a theme's declared variables. Changes apply live (throttled
-  // while dragging) and are saved per theme, so the theme file is never edited.
+  // ---- the panel: one page, the same design as the browser extension's popup ----------------
+  var PANEL_CSS = [
+    '#theames-panel{position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.45);backdrop-filter:blur(2px)}',
+    '#theames-panel .tp-card{width:420px;max-width:94vw;max-height:86vh;display:flex;flex-direction:column;background:#1f1f23;color:#ececf1;border-radius:14px;box-shadow:0 16px 50px rgba(0,0,0,.6);font:13px/1.45 -apple-system,"Segoe UI",system-ui,sans-serif;overflow:hidden}',
+    '#theames-panel .tp-head{display:flex;align-items:center;gap:8px;padding:12px 14px;border-bottom:1px solid #34343c}',
+    '#theames-panel .tp-title{flex:1;font-size:14px}#theames-panel .tp-title b{font-weight:700}',
+    '#theames-panel .tp-body{overflow:auto;padding:10px 12px 14px}',
+    '#theames-panel .tp-box{background:#29292e;border-radius:10px;padding:10px 12px;margin-bottom:10px}',
+    '#theames-panel .tp-box h3{margin:0 0 6px;font-size:13px;font-weight:600}',
+    '#theames-panel .tp-th{display:flex;align-items:baseline;gap:6px}#theames-panel .tp-th b{font-size:13px}',
+    '#theames-panel label.tp-part{display:flex;align-items:center;gap:8px;padding:3px 0;cursor:pointer;margin:0}',
+    '#theames-panel .tp-part input{margin:0}',
+    '#theames-panel .tp-kind{font-size:11px;color:#9a9aa6;min-width:66px}',
+    '#theames-panel .tp-vars{margin:6px 0 2px;padding-top:6px;border-top:1px solid #34343c}',
+    '#theames-panel .tp-var{display:flex;align-items:center;gap:8px;padding:3px 0}#theames-panel .tp-var span{flex:1;font-size:12px}',
+    '#theames-panel .tp-var input[type=range]{width:120px}',
+    '#theames-panel .tp-var input[type=color]{width:34px;height:22px;padding:0;border:1px solid #34343c;border-radius:4px;background:none}',
+    '#theames-panel .tp-foot{display:flex;align-items:center;gap:8px;margin-top:6px;padding-top:6px;border-top:1px solid #34343c;font-size:12px;color:#9a9aa6}',
+    '#theames-panel .tp-grow{flex:1}',
+    '#theames-panel button{font:inherit;padding:5px 10px;border-radius:6px;border:1px solid #34343c;background:#1f1f23;color:#ececf1;cursor:pointer}',
+    '#theames-panel button:hover{border-color:#7f85f5}#theames-panel button:disabled{opacity:.5;cursor:default}',
+    '#theames-panel button.tp-primary{background:#7f85f5;border-color:#7f85f5;color:#fff}',
+    '#theames-panel button.tp-danger{color:#ff8a80}',
+    '#theames-panel button.tp-link{border:0;background:none;padding:0;color:#9a9aa6;text-decoration:underline}',
+    '#theames-panel button.tp-x{border:0;background:none;color:#9a9aa6;font-size:14px;padding:4px 6px}',
+    '#theames-panel .tp-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px}',
+    '#theames-panel .tp-check{display:flex;gap:8px;align-items:center;cursor:pointer;margin:0}',
+    '#theames-panel .tp-small{font-size:12px}#theames-panel .tp-muted{color:#9a9aa6}#theames-panel .tp-bad{color:#ff8a80}',
+    '#theames-panel .tp-untrusted{margin:4px 0 6px;padding:6px 8px;border-radius:6px;background:rgba(255,138,128,.14);font-size:12px}',
+    '#theames-panel .tp-upd{display:flex;align-items:center;gap:8px;padding:3px 0}',
+    '#theames-panel .tp-empty{color:#9a9aa6;padding:16px 0;text-align:center}'
+  ].join('');
+
   function toHex(v) {
     v = String(v || '').trim();
     if (/^#[0-9a-f]{3}$/i.test(v)) return '#' + v[1] + v[1] + v[2] + v[2] + v[3] + v[3];
     return /^#[0-9a-f]{6}$/i.test(v) ? v.toLowerCase() : '#000000';
   }
-  function variableRows(t) {
-    var wrap = el('div', { style: 'margin-top:8px;padding-top:8px;border-top:1px solid #3a3a3a' },
-      [el('div', { text: 'Customize', style: 'font-weight:600;opacity:.8;margin-bottom:4px' })]);
-    (t.variables || []).forEach(function (v) {
-      var timer = null, last = null;
-      var isRange = v.type === 'range', isToggle = v.type === 'toggle';
-      var input = isToggle
-        ? el('input', { type: 'checkbox', style: 'width:16px;height:16px;margin:0 11px;cursor:pointer' })
-        : isRange
-        ? el('input', { type: 'range', min: String(v.min != null ? v.min : 0), max: String(v.max != null ? v.max : 10), step: String(v.step != null ? v.step : 1),
-            style: 'width:110px;cursor:pointer' })
-        : el('input', { type: 'color', style: 'width:38px;height:26px;padding:0;border:1px solid #555;border-radius:6px;background:none;cursor:pointer' });
-      function isOn(x) { return !/^(|0|false|off|no)$/i.test(String(x == null ? '' : x).trim()); }
-      function setInput(x) { if (isToggle) input.checked = isOn(x); else input.value = isRange ? String(x) : toHex(x); }
-      function cur() { return isToggle ? (input.checked ? '1' : '0') : input.value; }
-      setInput(v.value);
-      var readout = isRange ? el('span', { text: String(v.value), style: 'min-width:20px;text-align:right;opacity:.8' }) : null;
-      function same(a, b) { return isToggle ? isOn(a) === isOn(b) : isRange ? String(a) === String(b) : toHex(a) === toHex(b); }
-      var reset = el('button', { text: '\u21BA', title: 'Reset to default',
-        style: 'background:none;border:0;color:#fff;cursor:pointer;font-size:15px;opacity:.7;display:' + (same(v.value, v.default) ? 'none' : 'inline') });
-      function send(value) {
-        last = value;
-        req('setVariable', { file: t.file, name: v.name, value: value });
-        reset.style.display = (value === null || same(value, v.default)) ? 'none' : 'inline';
-      }
-      input.addEventListener('input', function () {
-        if (readout) readout.textContent = cur();
-        if (timer) return;
-        timer = setTimeout(function () { timer = null; send(cur()); }, 120);
-      });
-      input.addEventListener('change', function () {
-        if (timer) { clearTimeout(timer); timer = null; }
-        if (last !== cur()) send(cur());
-      });
-      reset.addEventListener('click', function () {
-        setInput(v.default);
-        if (readout) readout.textContent = cur();
-        send(null);
-      });
-      wrap.appendChild(el('label', { style: 'display:flex;gap:8px;align-items:center;padding:3px 0' },
-        [input, el('span', { text: v.label || v.name, style: 'flex:1' })].concat(readout ? [readout] : []).concat([reset])));
+  function cls(c, props) { props = props || {}; props['class'] = c; return props; }
+  // A button that needs a second click within 4 s.
+  function twoStep(label, again, run, c) {
+    var armed = null;
+    var b = el('button', cls(c || '', { text: label, onclick: function () {
+      if (!armed) { b.textContent = again; armed = setTimeout(function () { armed = null; b.textContent = label; }, 4000); return; }
+      clearTimeout(armed); b.disabled = true; run();
+    } }));
+    return b;
+  }
+
+  function variableRow(t, v, disabled) {
+    var isRange = v.type === 'range', isToggle = v.type === 'toggle', timer = null;
+    function isOn(x) { return !/^(|0|false|off|no)$/i.test(String(x == null ? '' : x).trim()); }
+    var input = el('input', isToggle ? { type: 'checkbox' } : isRange
+      ? { type: 'range', min: String(v.min != null ? v.min : 0), max: String(v.max != null ? v.max : 10), step: String(v.step != null ? v.step : 1) }
+      : { type: 'color' });
+    if (isToggle) input.checked = isOn(v.value); else input.value = isRange ? String(v.value) : toHex(v.value);
+    input.disabled = !!disabled;
+    function same(a, b) { return isToggle ? isOn(a) === isOn(b) : isRange ? String(a) === String(b) : toHex(a) === toHex(b); }
+    var reset = el('button', cls('tp-link', { text: 'reset', title: "Back to the theme's default" }));
+    reset.style.display = same(v.value, v.default) ? 'none' : '';
+    function cur() { return isToggle ? (input.checked ? '1' : '0') : input.value; }
+    function send(value) {
+      req('setVariable', { file: t.file, name: v.name, value: value });
+      reset.style.display = value === null || same(value, v.default) ? 'none' : '';
+    }
+    input.addEventListener(isToggle ? 'change' : 'input', function () {
+      clearTimeout(timer);
+      timer = setTimeout(function () { send(cur()); }, 120);
     });
-    return wrap;
+    reset.addEventListener('click', function () {
+      if (isToggle) input.checked = isOn(v.default); else input.value = isRange ? String(v.default) : toHex(v.default);
+      send(null);
+    });
+    return el('div', cls('tp-var'), [el('span', { text: v.label || v.name }), input, reset]);
   }
 
   function renderPanel(data) {
-    var sel = data.selection || { mods: [], background: null, icon: null };
+    var sel = data.selection || { mods: [], background: null, chats: null, icon: null };
     var modSel = sel.mods || [];
 
-    var sections = [];
-    (data.themes || []).forEach(function (t) {
-      var rows = [];
-      (t.mods || []).forEach(function (m) {
-        var ref = t.file + '::' + m;
-        var cb = el('input', { type: 'checkbox', 'data-mod': ref });
-        cb.checked = modSel.indexOf(ref) >= 0;
-        rows.push(el('label', { style: 'display:flex;gap:8px;align-items:center;padding:2px 0;cursor:pointer' },
-          [cb, el('span', { text: 'mod · ' + m })]));
-      });
-      (t.backgrounds || []).forEach(function (b) {
-        var ref = t.file + '::' + b;
-        var rb = el('input', { type: 'radio', name: 'theames-bg', 'data-bg': ref });
-        rb.checked = sel.background === ref;
-        rows.push(el('label', { style: 'display:flex;gap:8px;align-items:center;padding:2px 0;cursor:pointer' },
-          [rb, el('span', { text: 'background · ' + b })]));
-      });
-      (t.chats || []).forEach(function (c) {
-        var ref = t.file + '::' + c;
-        var rc = el('input', { type: 'radio', name: 'theames-chat', 'data-chat': ref });
-        rc.checked = sel.chats === ref;
-        rows.push(el('label', { style: 'display:flex;gap:8px;align-items:center;padding:2px 0;cursor:pointer' },
-          [rc, el('span', { text: 'chats · ' + c })]));
-      });
-      if (t.hasIcon) {
-        var ir = el('input', { type: 'radio', name: 'theames-icon', 'data-icon': t.file });
-        ir.checked = sel.icon === t.file;
-        rows.push(el('label', { style: 'display:flex;gap:8px;align-items:center;padding:2px 0;cursor:pointer' },
-          [ir, el('span', { text: 'icon · ' + t.name })]));
-      }
-      if ((t.variables || []).length) rows.push(variableRows(t));
-      // this theme's own "check for updates" toggle (off = never offered an update)
-      var au = el('input', { type: 'checkbox', 'data-tid': 'theames-theme-auto', 'data-file': t.file, style: 'margin:0;cursor:pointer' });
-      au.checked = t.autoUpdate !== false;
-      au.addEventListener('change', function () { req('setThemeAutoUpdate', { file: t.file, on: au.checked }); });
-      rows.push(el('label', { style: 'display:flex;gap:8px;align-items:center;padding:6px 0 0;margin-top:6px;border-top:1px solid #333;cursor:pointer;font-size:12px;opacity:.8' },
-        [au, el('span', { text: 'Check for updates' })]));
-      // A file Theames hasn't verified (added by hand, or changed since it was trusted) is never
-      // applied: its parts can't be picked until the user trusts it in Theames' own native dialog.
-      var head = [el('div', { text: t.name + '  ' + (t.version || ''), style: 'font-weight:600;margin-bottom:4px' })];
-      if (t.trust && t.trust !== 'trusted') {
-        rows.forEach(function (r) { [].forEach.call(r.querySelectorAll ? r.querySelectorAll('input,button') : [], function (i) { i.disabled = true; }); r.style.opacity = '.45'; });
-        var changed = t.trust === 'changed';
-        var trustBtn = el('button', { text: 'Trust\u2026', 'data-tid': 'theames-trust-theme', 'data-file': t.file, style: btnStyle(changed ? '#a4262c' : '#5b5fc7') + ';padding:4px 10px;flex:none',
-          onclick: function () {
-            trustBtn.disabled = true; trustBtn.textContent = 'Answer the Theames dialog\u2026';
-            req('trustTheme', { file: t.file }).then(function () { openPanel(); }).catch(function () { openPanel(); });
-          } });
-        head.push(el('div', { 'data-tid': 'theames-untrusted', style: 'display:flex;gap:8px;align-items:center;margin:4px 0 8px;padding:6px 8px;border-radius:6px;font-size:12px;background:' + (changed ? '#4a1c1f' : '#2b2d4a') }, [
-          el('span', { text: changed
-            ? '\u26a0 This file changed since you trusted it, so Theames isn\u2019t loading it.'
-            : 'Added outside Theames\u2019 updates. Not loaded until you trust it.', style: 'flex:1' }),
-          trustBtn]));
-      }
-      sections.push(el('div', { 'data-file': t.file, style: 'margin:10px 0;padding:8px;border:1px solid #3a3a3a;border-radius:8px' }, head.concat(rows)));
-    });
-
-    // "Default Teams" is a built-in theme card first in the list. Its rows are the
-    // empty choice (data-bg / data-chat / data-icon = "") in the same radio groups, so
-    // picking one clears that component back to stock Teams (the icon: Teams' own).
-    var stockBg = el('input', { type: 'radio', name: 'theames-bg', 'data-bg': '' });
-    stockBg.checked = !sel.background;
-    var stockChat = el('input', { type: 'radio', name: 'theames-chat', 'data-chat': '' });
-    stockChat.checked = !sel.chats;
-    var stockIcon = el('input', { type: 'radio', name: 'theames-icon', 'data-icon': '' });
-    stockIcon.checked = !sel.icon;
-    var theamesIcon = el('input', { type: 'radio', name: 'theames-icon', 'data-icon': '@theames' });
-    theamesIcon.checked = sel.icon === '@theames';
-    sections.unshift(el('div', { style: 'margin:10px 0;padding:8px;border:1px solid #3a3a3a;border-radius:8px' }, [
-      el('div', { text: 'Default Teams', style: 'font-weight:600;margin-bottom:4px' }),
-      el('label', { style: 'display:flex;gap:8px;align-items:center;padding:2px 0;cursor:pointer' },
-        [stockBg, el('span', { text: 'background · Default Teams' })]),
-      el('label', { style: 'display:flex;gap:8px;align-items:center;padding:2px 0;cursor:pointer' },
-        [stockChat, el('span', { text: 'chats · Default Teams' })]),
-      el('label', { style: 'display:flex;gap:8px;align-items:center;padding:2px 0;cursor:pointer' },
-        [stockIcon, el('span', { text: 'icon · Default Teams' })])
-    ].concat(data.theamesIcon ? [el('label', { style: 'display:flex;gap:8px;align-items:center;padding:2px 0;cursor:pointer' },
-        [theamesIcon, el('span', { text: 'icon · Theames' })])] : [])));
-
-    if (!(data.themes || []).length) {
-      sections.push(el('div', { text: 'No themes installed. Drop .theame files into the themes folder.', style: 'opacity:.7;padding:8px' }));
+    // Every choice applies at once. One save at a time, always with what's ticked now: saves sent
+    // together could be stored out of order, and an older one would undo the newest click.
+    var saving = false, again = false;
+    function save() {
+      if (saving) { again = true; return; }
+      saving = true;
+      var q = function (s) { return document.querySelector('#' + PANEL_ID + ' ' + s); };
+      var pick = function (s, attr) { var e = q(s); return e ? e.getAttribute(attr) || null : null; };
+      req('setSelection', {
+        mods: [].slice.call(document.querySelectorAll('#' + PANEL_ID + ' input[data-mod]:checked')).map(function (c) { return c.getAttribute('data-mod'); }),
+        background: pick('input[data-bg]:checked', 'data-bg'),
+        chats: pick('input[data-chat]:checked', 'data-chat'),
+        icon: pick('input[data-icon]:checked', 'data-icon')
+      }).catch(function (e) { console.error('[theames] setSelection', e); })
+        .then(function () { saving = false; if (again) { again = false; save(); } });
+    }
+    function part(type, group, attr, ref, checked, kind, name, disabled) {
+      var props = { type: type };
+      props[attr] = ref;
+      if (type === 'radio') props.name = 'theames-' + group;
+      var input = el('input', props);
+      input.checked = !!checked;
+      input.disabled = !!disabled;
+      input.addEventListener('change', save);
+      return el('label', cls('tp-part'), [input, el('span', cls('tp-kind', { text: kind })), el('span', { text: name })]);
     }
 
-    var apply = el('button', {
-      text: 'Apply', style: btnStyle('#5b5fc7'),
-      onclick: function () {
-        var mods = [].slice.call(document.querySelectorAll('#' + PANEL_ID + ' input[data-mod]:checked')).map(function (c) { return c.getAttribute('data-mod'); });
-        var bgEl = document.querySelector('#' + PANEL_ID + ' input[data-bg]:checked');
-        var chatEl = document.querySelector('#' + PANEL_ID + ' input[data-chat]:checked');
-        var icEl = document.querySelector('#' + PANEL_ID + ' input[data-icon]:checked');
-        req('setSelection', {
-          mods: mods,
-          background: bgEl ? bgEl.getAttribute('data-bg') || null : null,
-          chats: chatEl ? chatEl.getAttribute('data-chat') || null : null,
-          icon: icEl ? icEl.getAttribute('data-icon') || null : null
-        }).then(function () {
-          apply.textContent = 'Applied ✓';
-          setTimeout(function () { apply.textContent = 'Apply'; }, 1200);
-        });
-      }
-    });
-    var openFolder = el('button', { text: 'Open themes folder', style: btnStyle('#444'), onclick: function () { req('openFolder'); } });
-    var close = el('button', { text: 'Close', style: btnStyle('#444'), onclick: closePanel });
-    // Uninstall: a second click within a few seconds confirms.
-    var armed = null;
-    var uninstall = el('button', {
-      text: 'Uninstall Theames', style: btnStyle('#7a2626'),
-      onclick: function () {
-        if (!armed) {
-          uninstall.textContent = 'Click again to uninstall';
-          armed = setTimeout(function () { armed = null; uninstall.textContent = 'Uninstall Theames'; }, 4000);
-          return;
-        }
-        clearTimeout(armed);
-        uninstall.textContent = 'Uninstalling…';
-        uninstall.disabled = true;
-        req('uninstall').catch(function () {});
-      }
-    });
+    var boxes = [];
+    // updates waiting (filled in below)
+    var upd = el('div', cls('tp-box'));
+    upd.style.display = 'none';
+    boxes.push(upd);
 
-    // Settings: background update checks, with a "Check now". Nothing installs until the user
-    // picks Update on one of the offers (or "Update all").
-    var upd = el('div', { style: 'margin:10px 0;padding:8px;border:1px solid #3a3a3a;border-radius:8px' });
+    // Teams' own look, as the empty choice in each group
+    boxes.push(el('div', cls('tp-box'), [
+      part('radio', 'bg', 'data-bg', '', !sel.background, 'background', 'Teams default'),
+      part('radio', 'chat', 'data-chat', '', !sel.chats, 'chats', 'Teams default'),
+      part('radio', 'icon', 'data-icon', '', !sel.icon, 'icon', 'Teams default'),
+      data.theamesIcon ? part('radio', 'icon', 'data-icon', '@theames', sel.icon === '@theames', 'icon', 'Theames') : null
+    ].filter(Boolean)));
+
+    (data.themes || []).forEach(function (t) {
+      // A file Theames hasn't verified (added by hand, or changed since it was trusted) is never
+      // applied: its parts can't be picked until the user trusts it in Theames' own native dialog.
+      var off = t.trust && t.trust !== 'trusted';
+      var kids = [el('div', cls('tp-th'), [el('b', { text: t.name }), el('span', cls('tp-muted tp-small tp-grow', { text: t.version || '' }))])];
+      if (off) {
+        var trustBtn = el('button', cls('tp-link', { text: 'Trust…', 'data-tid': 'theames-trust-theme', 'data-file': t.file, onclick: function () {
+          trustBtn.disabled = true; trustBtn.textContent = 'Answer the Theames dialog…';
+          req('trustTheme', { file: t.file }).then(openPanel, openPanel);
+        } }));
+        kids.push(el('div', cls('tp-untrusted', { 'data-tid': 'theames-untrusted' }), [
+          el('span', { text: t.trust === 'changed' ? 'Changed since you trusted it, so it’s off. ' : 'Added outside Theames’ updates, so it’s off. ' }), trustBtn]));
+      }
+      (t.mods || []).forEach(function (m) { kids.push(part('checkbox', 'mod', 'data-mod', t.file + '::' + m, modSel.indexOf(t.file + '::' + m) >= 0, 'mod', m, off)); });
+      (t.backgrounds || []).forEach(function (b) { kids.push(part('radio', 'bg', 'data-bg', t.file + '::' + b, sel.background === t.file + '::' + b, 'background', b, off)); });
+      (t.chats || []).forEach(function (c) { kids.push(part('radio', 'chat', 'data-chat', t.file + '::' + c, sel.chats === t.file + '::' + c, 'chats', c, off)); });
+      if (t.hasIcon) kids.push(part('radio', 'icon', 'data-icon', t.file, sel.icon === t.file, 'icon', t.name, off));
+      if ((t.variables || []).length) kids.push(el('div', cls('tp-vars'), t.variables.map(function (v) { return variableRow(t, v, off); })));
+      // this theme's own "check for updates" switch (off = never offered an update)
+      var au = el('input', { type: 'checkbox', 'data-tid': 'theames-theme-auto', 'data-file': t.file });
+      au.checked = t.autoUpdate !== false;
+      au.addEventListener('change', function () { req('setThemeAutoUpdate', { file: t.file, on: au.checked }); });
+      kids.push(el('div', cls('tp-foot'), [
+        el('label', cls('tp-check tp-grow'), [au, el('span', { text: 'Check for updates' })]),
+        twoStep('Remove', 'Remove?', function () { req('removeTheme', { file: t.file }).then(openPanel, openPanel); }, 'tp-link')
+      ]));
+      boxes.push(el('div', cls('tp-box', { 'data-file': t.file }), kids));
+    });
+    if (!(data.themes || []).length) {
+      boxes.push(el('div', cls('tp-empty'), [el('span', { text: 'No themes yet. ' }),
+        el('button', cls('tp-link', { text: 'Open the themes folder', onclick: function () { req('openFolder'); } }))]));
+    }
+
+    // settings, on the same page
+    var auto = el('input', { type: 'checkbox', 'data-tid': 'theames-auto-check' });
+    var status = el('span', cls('tp-small tp-muted tp-grow', { 'data-tid': 'theames-update-status' }));
+    var check = el('button', { text: 'Check now', 'data-tid': 'theames-check-updates' });
+    boxes.push(el('div', cls('tp-box'), [
+      el('label', cls('tp-check'), [auto, el('span', { text: 'Check for updates automatically' })]),
+      el('div', cls('tp-row'), [status, check]),
+      el('div', cls('tp-row'), [
+        el('button', { text: 'Open themes folder', onclick: function () { req('openFolder'); } }),
+        el('span', cls('tp-grow')),
+        twoStep('Uninstall Theames', 'Click again to uninstall', function () { req('uninstall').catch(function () {}); }, 'tp-danger')
+      ])
+    ]));
+
     var wasBusy = false, pollTimer = null;
     function renderUpdates(u) {
-      while (upd.firstChild) upd.removeChild(upd.firstChild);
       var busy = !!(u.checking || u.installing);
-      var cb = el('input', { type: 'checkbox', 'data-tid': 'theames-auto-check', style: 'width:16px;height:16px;margin:0;cursor:pointer' });
-      cb.checked = !!u.auto;
-      cb.addEventListener('change', function () { req('setAutoCheck', { on: cb.checked }).then(renderUpdates).then(poll); });
-      var when = u.lastCheck && !busy ? ' \u00b7 checked ' + new Date(u.lastCheck * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '';
-      var check = el('button', { text: u.checking ? 'Checking\u2026' : 'Check now', 'data-tid': 'theames-check-updates', style: btnStyle('#444') + ';padding:4px 10px;flex:none',
-        onclick: function () { req('checkUpdates').then(renderUpdates).then(poll); } });
-      if (busy) check.disabled = true;
-      upd.appendChild(el('div', { text: 'Settings', style: 'font-weight:600;margin-bottom:4px' }));
-      upd.appendChild(el('label', { style: 'display:flex;gap:8px;align-items:center;padding:2px 0;cursor:pointer' },
-        [cb, el('span', { text: 'Check for updates automatically' })]));
-      upd.appendChild(el('div', { style: 'display:flex;gap:8px;align-items:center;margin-top:6px' }, [
-        el('span', { 'data-tid': 'theames-update-status', text: 'Theames ' + u.version + (u.message ? ' \u00b7 ' + u.message : '') + when,
-          style: 'flex:1;font-size:12px;' + (u.error ? 'color:#ff9a9a' : 'opacity:.75') }), check]));
+      auto.checked = !!u.auto;
+      var when = u.lastCheck && !busy ? ' · ' + new Date(u.lastCheck * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '';
+      status.textContent = (u.message || '') + when;
+      status.className = 'tp-small tp-grow ' + (u.error ? 'tp-bad' : 'tp-muted');
+      check.disabled = busy;
+      check.textContent = u.checking ? 'Checking…' : 'Check now';
       var offers = u.available || [];
-      if (offers.length) {
-        var list = el('div', { 'data-tid': 'theames-update-offers', style: 'margin-top:8px;padding-top:8px;border-top:1px solid #333' });
-        offers.forEach(function (o) {
-          var label = o.name + (o.from ? ' ' + o.from + ' \u2192 ' + o.to : ' ' + o.to) +
-            (o.replaces && o.replaces.length ? ' (replaces ' + o.replaces.map(function (f) { return f.replace(/\.theame$/, ''); }).join(', ') + ')' : '') +
-            (o.id === 'app' ? ' \u00b7 restarts Theames' : '');
-          var b = el('button', { text: 'Update', 'data-tid': 'theames-install-update', 'data-id': o.id, style: btnStyle('#5b5fc7') + ';padding:4px 10px;flex:none',
-            onclick: function () { req('installUpdates', { which: o.id }).then(renderUpdates).then(poll); } });
-          if (busy) b.disabled = true;
-          list.appendChild(el('div', { style: 'display:flex;gap:8px;align-items:center;padding:3px 0' },
-            [el('span', { text: label, style: 'flex:1;font-size:12px' }), b]));
-        });
-        if (offers.length > 1) {
-          var all = el('button', { text: u.installing ? 'Installing\u2026' : 'Update all', 'data-tid': 'theames-install-all', style: btnStyle('#5b5fc7') + ';margin-top:6px;width:100%',
-            onclick: function () { req('installUpdates', { which: 'all' }).then(renderUpdates).then(poll); } });
-          if (busy) all.disabled = true;
-          list.appendChild(all);
-        }
-        upd.appendChild(list);
+      while (upd.firstChild) upd.removeChild(upd.firstChild);
+      upd.style.display = offers.length || u.installing ? '' : 'none';
+      upd.appendChild(el('h3', { text: u.installing ? 'Installing…' : 'Updates' }));
+      var list = el('div', { 'data-tid': 'theames-update-offers' });
+      offers.forEach(function (o) {
+        var label = o.name + (o.from ? ' ' + o.from + ' → ' + o.to : ' ' + o.to) + (o.id === 'app' ? ' · restarts Theames' : '');
+        var b = el('button', cls('tp-primary', { text: 'Update', 'data-tid': 'theames-install-update', 'data-id': o.id,
+          onclick: function () { req('installUpdates', { which: o.id }).then(renderUpdates).then(poll); } }));
+        b.disabled = busy;
+        list.appendChild(el('div', cls('tp-upd'), [el('span', cls('tp-grow', { text: label })), b]));
+      });
+      upd.appendChild(list);
+      if (offers.length > 1) {
+        var all = el('button', { text: 'Update all', 'data-tid': 'theames-install-all', onclick: function () { req('installUpdates', { which: 'all' }).then(renderUpdates).then(poll); } });
+        all.disabled = busy;
+        upd.appendChild(el('div', cls('tp-row'), [all]));
       }
       // an install that just finished: reopen so the panel shows the new versions
       if (wasBusy && !busy && /^Updated/.test(u.message || '')) setTimeout(openPanel, 600);
@@ -530,38 +565,26 @@
         req('getUpdates').then(renderUpdates).then(poll).catch(function () {});
       }, 1000);
     }
-    // never hidden: if Theames can't be reached the version and Check now still show, with why
-    function updatesUnavailable(e) {
+    auto.addEventListener('change', function () { req('setAutoCheck', { on: auto.checked }).then(renderUpdates).then(poll); });
+    check.addEventListener('click', function () { req('checkUpdates').then(renderUpdates).then(poll); });
+    // never hidden: if Theames can't be reached, Check now still shows, with why
+    req('getUpdates').then(renderUpdates).then(poll).catch(function (e) {
       renderUpdates({ version: data.version || '?', auto: true, message: "Couldn't get the update status from Theames" + (e && e.message ? ' (' + e.message + ')' : ''), error: true, available: [] });
-    }
-    req('getUpdates').then(renderUpdates).then(poll).catch(updatesUnavailable);
+    });
 
-    var card = el('div', {
-      style: 'width:380px;max-width:92vw;max-height:82vh;overflow:auto;' +
-        'background:#1f1f1f;color:#fff;border:1px solid #3a3a3a;border-radius:14px;padding:18px;' +
-        'font:13px -apple-system,Segoe UI,sans-serif;box-shadow:0 16px 50px rgba(0,0,0,.6)'
-    }, [
-      el('div', { style: 'display:flex;align-items:baseline;gap:8px;margin-bottom:10px' }, [
-        el('span', { text: 'Theames', style: 'font-size:17px;font-weight:700' }),
-        el('span', { text: data.version ? 'v' + data.version : '', 'data-tid': 'theames-version', style: 'font-size:12px;opacity:.6' })])
-    ].concat(sections).concat([
-      el('div', { style: 'display:flex;gap:8px;margin-top:12px;flex-wrap:wrap' }, [apply, openFolder, close]),
-      upd,
-      el('div', { style: 'margin-top:14px;padding-top:10px;border-top:1px solid #3a3a3a' }, [uninstall])
-    ]));
-
-    var overlay = el('div', {
-      id: PANEL_ID,
-      style: 'position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;' +
-        'background:rgba(0,0,0,.45);backdrop-filter:blur(2px)',
-      onclick: function (e) { if (e.target === overlay) closePanel(); }
-    }, [card]);
-
-    // Close on Escape while the modal is open (cleared in closePanel).
+    var card = el('div', cls('tp-card'), [
+      el('div', cls('tp-head'), [
+        el('span', { text: '🎨' }),
+        el('div', cls('tp-title'), [el('b', { text: 'Theames' }), el('span', cls('tp-muted', { text: data.version ? ' v' + data.version : '', 'data-tid': 'theames-version' }))]),
+        el('button', cls('tp-x', { text: '✕', 'aria-label': 'Close', onclick: closePanel }))
+      ]),
+      el('div', cls('tp-body'), boxes)
+    ]);
+    var style = el('style', { text: PANEL_CSS });
+    var overlay = el('div', { id: PANEL_ID, onclick: function (e) { if (e.target === overlay) closePanel(); } }, [style, card]);
     overlay.tabIndex = -1;
     escHandler = function (ev) { if (ev.key === 'Escape') closePanel(); };
     document.addEventListener('keydown', escHandler);
-
     document.body.appendChild(overlay);
   }
 

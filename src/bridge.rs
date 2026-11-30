@@ -177,6 +177,40 @@ pub async fn handle(shared: &Arc<Shared>, action: &str, payload: Value) -> Resul
                 None => Ok((json!({ "trusted": false }), Reinject::None)),
             }
         }
+        // payload: { file } - the panel's Remove: the file moves to <data>/removed (so it can be put
+        // back by hand), its trusted hash is forgotten, and nothing selected from it stays on.
+        "removeTheme" => {
+            let file = payload["file"].as_str().ok_or_else(|| anyhow!("removeTheme: missing file"))?.to_string();
+            if file.contains(['/', '\\']) || file.starts_with('.') || !file.to_lowercase().ends_with(".theame") {
+                return Err(anyhow!("removeTheme: bad file name"));
+            }
+            let src = shared.themes_dir.join(&file);
+            if !src.is_file() {
+                return Err(anyhow!("removeTheme: no such theme"));
+            }
+            let bin = crate::config::base_dir().join("removed");
+            std::fs::create_dir_all(&bin)?;
+            let mut dest = bin.join(&file);
+            if dest.exists() {
+                let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                dest = bin.join(format!("{}.{stamp}.theame", file.trim_end_matches(".theame")));
+            }
+            std::fs::rename(&src, &dest)?;
+            crate::trust::forget(&file).ok();
+            {
+                let mut cfg = shared.config.lock().await;
+                let from = |r: &str| r.split("::").next() == Some(file.as_str());
+                cfg.selection.mods.retain(|r| !from(r));
+                if cfg.selection.background.as_deref().is_some_and(from) { cfg.selection.background = None; }
+                if cfg.selection.chats.as_deref().is_some_and(from) { cfg.selection.chats = None; }
+                if cfg.selection.icon.as_deref() == Some(file.as_str()) { cfg.selection.icon = None; }
+                cfg.variables.remove(&file);
+                cfg.theme_updates_off.retain(|f| !f.eq_ignore_ascii_case(&file));
+                cfg.save()?;
+            }
+            println!("[theames] removed {file} (moved to {})", dest.display());
+            Ok((json!({ "ok": true }), Reinject::Apply))
+        }
         "openFolder" => {
             open_folder(&shared.themes_dir);
             Ok((json!({ "ok": true }), Reinject::None))

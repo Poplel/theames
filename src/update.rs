@@ -200,13 +200,14 @@ pub async fn check(shared: Arc<Shared>) {
             Ok(a) => p.app = a,
             Err(e) => {
                 eprintln!("[theames] app update check failed: {e:#}");
-                failed.push(format!("Couldn't check for a new Theames: {e}"));
+                failed.push("Couldn't check for a new Theames".to_string());
             }
         }
     }
     let found = offers();
+    // short for the panel (the details are in the log above)
     let msg = if !failed.is_empty() {
-        failed.join(". ")
+        "Couldn't check for updates".to_string()
     } else if found.is_empty() {
         "Everything is up to date".to_string()
     } else {
