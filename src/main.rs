@@ -15,6 +15,7 @@ mod dock;
 mod extension;
 mod inject;
 mod instance;
+mod notify;
 mod teams;
 mod theame;
 mod trust;
@@ -272,6 +273,76 @@ async fn run() -> Result<()> {
     supervise(&shared, &chan, resident).await
 }
 
+/// Security events (something other than Theames trying to change Teams: a debug port or pipe,
+/// another extension, a changed Theames extension, a changed launch setting). Each one closes Teams
+/// and opens it again clean, with a notification. The 10th within an hour closes Teams and keeps it
+/// closed for the rest of that hour, with a dialog.
+#[derive(Default)]
+struct Guard {
+    events: std::collections::VecDeque<Instant>,
+    locked_until: Option<Instant>,
+}
+impl Guard {
+    fn locked(&self) -> bool {
+        self.locked_until.is_some_and(|t| Instant::now() < t)
+    }
+    /// A lockout saved by an earlier run (Theames restarted, or Windows' Theames quit with Teams).
+    fn from_config(until_unix: u64) -> Self {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let locked_until = (until_unix > now).then(|| Instant::now() + Duration::from_secs(until_unix - now));
+        Guard { events: Default::default(), locked_until }
+    }
+}
+const EVENTS_BEFORE_LOCKOUT: usize = 10;
+
+async fn security_event(guard: &mut Guard, cfg: &Config, what: &str) {
+    security_event_removing(guard, cfg, what, Vec::new()).await
+}
+
+/// `security_event`, also deleting `remove` (a foreign extension's installed files) once Teams is closed.
+async fn security_event_removing(guard: &mut Guard, cfg: &Config, what: &str, remove: Vec<std::path::PathBuf>) {
+    eprintln!("[theames] SECURITY: {what}");
+    let now = Instant::now();
+    guard.events.push_back(now);
+    while guard.events.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(3600)) {
+        guard.events.pop_front();
+    }
+    let n = guard.events.len();
+    let c = teams::config_clone(cfg);
+    let _ = tokio::task::spawn_blocking(move || teams::close(&c)).await;
+    for dir in remove {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => eprintln!("[theames] SECURITY: removed {}", dir.display()),
+            Err(e) => eprintln!("[theames] couldn't remove {}: {e}", dir.display()),
+        }
+    }
+    if guard.locked() {
+        notify::notify("Theames closed Microsoft Teams again", &format!("{what}. Teams stays closed for now."));
+    } else if n >= EVENTS_BEFORE_LOCKOUT {
+        let until = guard.events.front().copied().unwrap_or(now) + Duration::from_secs(3600);
+        guard.locked_until = Some(until);
+        if let Some(shared) = SHARED.get() {
+            let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+                + until.saturating_duration_since(now).as_secs();
+            let mut c = shared.config.lock().await;
+            c.security_lockout_until = unix;
+            c.save().ok();
+        }
+        let mins = until.saturating_duration_since(now).as_secs() / 60 + 1;
+        eprintln!("[theames] SECURITY: {n} events in an hour; Teams stays closed for {mins} min");
+        notify::alert(
+            "Theames closed Microsoft Teams",
+            &format!("{what}.\n\nThat's {n} security problems in the last hour, so Theames has closed Teams and won't open it again for about {mins} minutes. Something on this computer may be trying to take control of Teams: check it for software you don't recognise."),
+        );
+    } else {
+        notify::notify("Theames restarted Microsoft Teams", &format!("{what}. Theames closed Teams and opened it again without it."));
+        let c = teams::config_clone(cfg);
+        if let Err(e) = tokio::task::spawn_blocking(move || teams::launch(&c)).await.unwrap_or_else(|e| Err(anyhow::anyhow!("{e}"))) {
+            eprintln!("[theames] couldn't reopen Teams: {e:#}");
+        }
+    }
+}
+
 /// Keep Teams running with the extension and without a debug port, until Teams closes (Windows)
 /// or for good (macOS, Theames.app). Teams with a debug port is restarted without it. After Teams
 /// starts, its extension has to check in; if it doesn't, Teams is restarted with it (twice at most
@@ -288,7 +359,10 @@ async fn supervise(shared: &Arc<Shared>, chan: &Arc<channel::Channel>, resident:
         tokio::task::spawn_blocking(move || teams::is_running(&c))
     };
 
-    if port_open(cfg.debug_port).await? {
+    let mut guard = Guard::from_config(shared.config.lock().await.security_lockout_until);
+    if guard.locked() {
+        eprintln!("[theames] SECURITY: Teams stays closed after too many security events (until the hour is up)");
+    } else if port_open(cfg.debug_port).await? {
         println!("[theames] Teams has a debug port open; restarting it with the extension instead");
         blocking(teams::restart, &cfg).await??;
     } else if !running(&cfg).await? {
@@ -307,8 +381,10 @@ async fn supervise(shared: &Arc<Shared>, chan: &Arc<channel::Channel>, resident:
     let mut connected = false;
     let mut restarts = 0;
     let mut was_running = true;
+    let mut tick: u64 = 0;
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
+        tick += 1;
         let is_running = running(&cfg).await?;
         if !is_running {
             if was_running {
@@ -321,7 +397,8 @@ async fn supervise(shared: &Arc<Shared>, chan: &Arc<channel::Channel>, resident:
             was_running = false;
             continue;
         }
-        if !was_running {
+        let came_back = !was_running;
+        if came_back {
             // Teams came back (e.g. from its own Dock icon)
             started = Instant::now();
             connected = false;
@@ -331,9 +408,51 @@ async fn supervise(shared: &Arc<Shared>, chan: &Arc<channel::Channel>, resident:
             #[cfg(target_os = "macos")]
             bridge::sync_teams_icon(shared.clone()).await;
         }
-        if port_open(cfg.debug_port).await? {
-            println!("[theames] Teams has a debug port open; restarting it with the extension instead");
-            blocking(teams::restart, &cfg).await??;
+        // Every 10 s (and when Teams starts): nothing but Theames may change how Teams starts, or
+        // the extension Teams loads. Anything else is undone, and a Teams that may have loaded it
+        // is restarted.
+        let deep = came_back || tick % 5 == 0;
+        if deep {
+            #[cfg(target_os = "macos")]
+            if resident && !dock::session_env_ok() {
+                dock::set_session_env();
+                security_event(&mut guard, &cfg, "Something changed how Teams starts on this Mac (Theames put it back)").await;
+                started = Instant::now();
+                connected = false;
+                continue;
+            }
+            let records = tokio::task::spawn_blocking(teams::foreign_extension_records).await.unwrap_or_default();
+            if !records.is_empty() {
+                let what = format!("Found {}", records.iter().map(|r| r.what.as_str()).collect::<Vec<_>>().join("; "));
+                let remove = records.into_iter().filter_map(|r| r.files).collect();
+                security_event_removing(&mut guard, &cfg, &what, remove).await;
+                started = Instant::now();
+                connected = false;
+                continue;
+            }
+            let fixed = tokio::task::spawn_blocking(extension::repair).await.unwrap_or_default();
+            if !fixed.is_empty() {
+                let what = format!("Another program changed Theames' extension in Teams ({}); Theames put it back", fixed.join(", "));
+                security_event(&mut guard, &cfg, &what).await;
+                started = Instant::now();
+                connected = false;
+                continue;
+            }
+        }
+        // A debug port on any number, or a debug pipe, or another extension, however Teams was
+        // started (macOS: checked every 2 s; Windows: every 10 s, its process query is slower).
+        let flag_check = cfg!(target_os = "macos") || deep;
+        let flagged = port_open(cfg.debug_port).await?
+            || (flag_check && tokio::task::spawn_blocking(teams::debug_flag_running).await.unwrap_or(false));
+        if flagged {
+            security_event(&mut guard, &cfg, "Teams was started with a debugging port, which would let other programs control it").await;
+            started = Instant::now();
+            connected = false;
+            continue;
+        }
+        let foreign_flag = if flag_check { tokio::task::spawn_blocking(teams::foreign_extension_flag).await.unwrap_or(None) } else { None };
+        if let Some(what) = foreign_flag {
+            security_event(&mut guard, &cfg, &what).await;
             started = Instant::now();
             connected = false;
             continue;
@@ -343,7 +462,7 @@ async fn supervise(shared: &Arc<Shared>, chan: &Arc<channel::Channel>, resident:
             connected = true;
         }
         // (once connected, silence is normal: a hidden Teams window slows its timers right down)
-        if !connected && started.elapsed() > Duration::from_secs(45) {
+        if !connected && started.elapsed() > Duration::from_secs(45) && !guard.locked() {
             if restarts >= 2 {
                 if restarts == 2 {
                     eprintln!("[theames] the Theames extension never connected after restarting Teams twice; giving up for this run");

@@ -13,6 +13,7 @@
 
 use anyhow::{Context, Result};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const SHIM: &str = include_str!("ext/shim.js");
@@ -57,6 +58,18 @@ pub fn browser_args() -> String {
     format!("--embedded-browser-webview-enable-extension --load-extension={d}")
 }
 
+/// Every file Theames put in the extension folder, with its exact bytes (path inside the folder ->
+/// contents). `repair` puts back anything that differs and removes anything else.
+static EXPECTED: std::sync::Mutex<BTreeMap<String, Vec<u8>>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// Write a file and record it, under the lock `repair` holds too, so a check never sees a file
+/// Theames is still writing as someone else's.
+fn expect(rel: &str, data: &[u8]) -> Result<()> {
+    let mut exp = EXPECTED.lock().unwrap();
+    exp.insert(rel.to_string(), data.to_vec());
+    write_file(&dir().join(rel), data)
+}
+
 /// Write the extension's files (everything but `mods/`, which `write_mod` fills on demand).
 pub fn write(port: u16, server_pub_b64: &str, token_b64: Option<&str>) -> Result<()> {
     let dir = dir();
@@ -66,12 +79,6 @@ pub fn write(port: u16, server_pub_b64: &str, token_b64: Option<&str>) -> Result
     // worker for an unchanged name, even when the file and version changed
     let build = &crate::trust::sha256_hex(BACKGROUND.as_bytes())[..10];
     let worker = format!("background-{build}.js");
-    for f in std::fs::read_dir(&dir)?.flatten() {
-        let n = f.file_name().to_string_lossy().into_owned();
-        if n.starts_with("background-") && n != worker {
-            let _ = std::fs::remove_file(f.path());
-        }
-    }
     let teams = "https://teams.microsoft.com/*";
     let manifest = json!({
         "manifest_version": 3,
@@ -87,11 +94,14 @@ pub fn write(port: u16, server_pub_b64: &str, token_b64: Option<&str>) -> Result
             "run_at": "document_start", "all_frames": false, "match_origin_as_fallback": true
         }]
     });
-    write_file(&dir.join("manifest.json"), serde_json::to_string_pretty(&manifest)?.as_bytes())?;
-    write_file(&dir.join("shim.js"), SHIM.replace("__EXT_ID__", &id(&dir)).as_bytes())?;
-    write_file(&dir.join("bootstrap.js"), BOOTSTRAP.as_bytes())?;
-    write_file(&dir.join(&worker), BACKGROUND.as_bytes())?;
-    write_pair(port, server_pub_b64, token_b64)
+    EXPECTED.lock().unwrap().clear();
+    expect("manifest.json", serde_json::to_string_pretty(&manifest)?.as_bytes())?;
+    expect("shim.js", SHIM.replace("__EXT_ID__", &id(&dir)).as_bytes())?;
+    expect("bootstrap.js", BOOTSTRAP.as_bytes())?;
+    expect(&worker, BACKGROUND.as_bytes())?;
+    write_pair(port, server_pub_b64, token_b64)?;
+    repair(); // and nothing else: files left over from earlier versions, or put there by anything else
+    Ok(())
 }
 
 /// `pair.json`: how the extension finds and checks Theames (and, while unpaired, the token).
@@ -100,36 +110,60 @@ pub fn write_pair(port: u16, server_pub_b64: &str, token_b64: Option<&str>) -> R
     if let Some(t) = token_b64 {
         pair["token"] = json!(t);
     }
-    write_file(&dir().join("pair.json"), serde_json::to_string(&pair)?.as_bytes())
+    expect("pair.json", serde_json::to_string(&pair)?.as_bytes())
 }
 
-/// Write one mod's code as an extension file the browser can inject. Returns its path inside
-/// the extension (`mods/<sha256>.js`); the hash covers the code, so a changed mod is a new file.
+/// Write one mod's code as an extension file the browser can inject: `mods/<sha256 of the file>.js`.
+/// The extension only injects a file whose contents still match the hash in its name. Returns
+/// (file, hash of the mod's source - what the page uses to tell versions apart).
 pub fn write_mod(name: &str, source: &str) -> Result<(String, String)> {
     let hash = crate::trust::sha256_hex(source.as_bytes());
-    let rel = format!("mods/{hash}.js");
-    let path = dir().join(&rel);
-    if !path.exists() {
-        let body = format!(
-            "window.__theamesRunMod && window.__theamesRunMod({}, {}, function () {{\n{}\n}});\n",
-            serde_json::to_string(name)?,
-            serde_json::to_string(&hash)?,
-            source
-        );
-        write_file(&path, body.as_bytes())?;
-    }
+    let body = format!(
+        "window.__theamesRunMod && window.__theamesRunMod({}, {}, function () {{\n{}\n}});\n",
+        serde_json::to_string(name)?,
+        serde_json::to_string(&hash)?,
+        source
+    );
+    let rel = format!("mods/{}.js", crate::trust::sha256_hex(body.as_bytes()));
+    expect(&rel, body.as_bytes())?;
     Ok((rel, hash))
 }
 
-/// Remove mod files nothing refers to any more.
+/// Forget (and delete) mod files nothing refers to any more.
 pub fn prune_mods(keep: &[String]) {
-    let Ok(rd) = std::fs::read_dir(dir().join("mods")) else { return };
-    for f in rd.flatten() {
-        let rel = format!("mods/{}", f.file_name().to_string_lossy());
-        if !keep.contains(&rel) {
-            let _ = std::fs::remove_file(f.path());
+    EXPECTED.lock().unwrap().retain(|rel, _| !rel.starts_with("mods/") || keep.contains(rel));
+    repair();
+}
+
+/// Put the extension folder back exactly as Theames wrote it: changed files are rewritten, missing
+/// ones restored, anything else removed. Returns what was wrong, if anything: something other
+/// than Theames changed the extension (a script Teams may already have loaded).
+pub fn repair() -> Vec<String> {
+    let dir = dir();
+    let expected = EXPECTED.lock().unwrap();
+    let mut fixed = Vec::new();
+    for (rel, data) in expected.iter() {
+        let path = dir.join(rel);
+        if std::fs::read(&path).ok().as_deref() != Some(&data[..]) && write_file(&path, data).is_ok() {
+            fixed.push(format!("{rel} (changed)"));
         }
     }
+    // anything Theames didn't write: removed (in the folder and in mods/, nothing deeper is used)
+    for sub in ["", "mods"] {
+        let Ok(rd) = std::fs::read_dir(dir.join(sub)) else { continue };
+        for f in rd.flatten() {
+            let name = f.file_name().to_string_lossy().into_owned();
+            let rel = if sub.is_empty() { name.clone() } else { format!("{sub}/{name}") };
+            if (sub.is_empty() && name == "mods") || expected.contains_key(&rel) {
+                continue;
+            }
+            let gone = if f.path().is_dir() { std::fs::remove_dir_all(f.path()) } else { std::fs::remove_file(f.path()) };
+            if gone.is_ok() {
+                fixed.push(format!("{rel} (not Theames')"));
+            }
+        }
+    }
+    fixed
 }
 
 /// Uninstall: delete the extension (Teams drops it the next time it starts without it).

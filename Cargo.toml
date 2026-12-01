@@ -1,6 +1,6 @@
 [package]
 name = "theames"
-version = "2.0.2"
+version = "2.0.3"
 edition = "2024"
 
 [dependencies]
@@ -24,11 +24,13 @@ codegen-units = 1
 strip = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 dispatch2 = "0.3"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSRunningApplication", "NSWorkspace", "NSImage", "NSAlert", "NSTextField", "NSControl", "NSView", "NSAttributedString", "NSGraphics", "NSPanel", "NSWindow", "NSButton", "NSEvent"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSAttributedString", "NSDate", "NSDictionary", "NSError", "NSGeometry", "NSObject", "NSRunLoop", "NSString", "NSURL", "std"] }
 objc2-service-management = { version = "0.3", default-features = false, features = ["std", "SMAppService", "objc2", "objc2-foundation"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "UNUserNotificationCenter", "UNNotificationContent", "UNNotificationRequest", "UNNotificationTrigger", "UNNotificationSound", "block2"] }
 security-framework = "3"
 
 [target."cfg(windows)".dependencies]

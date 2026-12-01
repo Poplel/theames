@@ -175,6 +175,11 @@ fn alert(mtm: MainThreadMarker, title: &str, text: &str, buttons: &[&str], link:
     r - NSAlertFirstButtonReturn
 }
 
+/// A plain notice with an OK button. Must run on the main thread.
+pub fn notice(mtm: MainThreadMarker, title: &str, text: &str) {
+    alert(mtm, title, text, &["OK"], false);
+}
+
 /// Ask the user whether to trust a theme file (see `trust`). Must run on the main thread.
 pub fn confirm_trust(mtm: MainThreadMarker, title: &str, text: &str) -> bool {
     alert(mtm, title, text, &["Don't Trust", "Trust"], false) == 1

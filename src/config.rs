@@ -39,6 +39,8 @@ pub struct Config {
     pub theme_updates_off: Vec<String>,
     /// Local port of the encrypted extension channel (0 = pick one; saved once picked).
     pub channel_port: u16,
+    /// Unix seconds until which Teams stays closed after too many security events (see main.rs).
+    pub security_lockout_until: u64,
 }
 
 fn yes() -> bool {
@@ -97,6 +99,7 @@ impl Default for Config {
             auto_check: true,
             theme_updates_off: Vec::new(),
             channel_port: 0,
+            security_lockout_until: 0,
         }
     }
 }

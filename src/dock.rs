@@ -69,6 +69,14 @@ pub fn set_session_env() {
     }
 }
 
+/// Is the session's Teams setting still Theames' own (nothing else changed it, e.g. to add a
+/// debug port)?
+pub fn session_env_ok() -> bool {
+    Command::new("launchctl").args(["getenv", "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"]).output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == crate::teams::browser_arg_env())
+        .unwrap_or(true)
+}
+
 /// Undo `set_session_env`.
 pub fn clear_session_env() {
     let _ = Command::new("launchctl").args(["unsetenv", "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"]).status();

@@ -48,6 +48,15 @@ pub fn debug_port_open(port: u16) -> bool {
     browser_ws_url(port).is_ok()
 }
 
+/// Is any Teams WebView process running with a debugging flag (a port on any number, or a pipe),
+/// however it was started? Theames never adds one (except a development build asked to).
+pub fn debug_flag_running() -> bool {
+    if dev_debug_port() {
+        return false;
+    }
+    webview_command_lines().iter().any(|l| l.contains("--remote-debugging-port") || l.contains("--remote-debugging-pipe") || l.contains("--remote-debugging-io-pipes"))
+}
+
 /// Is Teams running?
 pub fn is_running(config: &Config) -> bool {
     #[cfg(target_os = "macos")]
@@ -66,15 +75,194 @@ pub fn is_running(config: &Config) -> bool {
     }
 }
 
-/// Start Teams with the extension (it isn't running).
+/// Start Teams with the extension (it isn't running), and make sure it did start: a Teams that was
+/// still shutting down can swallow the first launch.
 pub fn launch(config: &Config) -> Result<()> {
-    spawn_teams(config)
+    for _ in 0..2 {
+        spawn_teams(config)?;
+        for _ in 0..30 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if is_running(config) {
+                return Ok(());
+            }
+        }
+    }
+    Err(anyhow!("Teams didn't start"))
+}
+
+/// Quit Teams completely: every one of its processes, so the next launch is a fresh one.
+pub fn close(config: &Config) {
+    kill_teams(config);
+    for _ in 0..40 {
+        if !any_teams_process(config) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    // still there: force-quit exactly Teams' own processes (by process id, never by a pattern that
+    // could match another program that merely mentions Teams)
+    #[cfg(target_os = "macos")]
+    for (pid, _) in teams_processes() {
+        let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).status();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+}
+
+/// Teams' own processes (pid, command line): those whose program is inside a Microsoft Teams.app.
+/// Matched on the program itself, not anywhere in the command line, so another process that only
+/// mentions Teams (a terminal, an editor) is never taken for it.
+#[cfg(target_os = "macos")]
+fn teams_processes() -> Vec<(u32, String)> {
+    let Ok(out) = std::process::Command::new("ps").args(["-axww", "-o", "pid=,args="]).output() else { return Vec::new() };
+    parse_teams_processes(&String::from_utf8_lossy(&out.stdout))
+}
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_teams_processes(ps: &str) -> Vec<(u32, String)> {
+    ps.lines()
+        .filter_map(|l| {
+            let l = l.trim_start();
+            let (pid, args) = l.split_once(' ')?;
+            let program = args.split(" --").next().unwrap_or("");
+            if !(program.starts_with('/') && program.contains("/Microsoft Teams.app/Contents/")) {
+                return None;
+            }
+            Some((pid.parse().ok()?, args.to_string()))
+        })
+        .collect()
 }
 
 /// Quit Teams and start it again with the extension (and no debug port).
 pub fn restart(config: &Config) -> Result<()> {
-    kill_teams(config);
-    spawn_teams(config)
+    close(config);
+    launch(config)
+}
+
+fn any_teams_process(config: &Config) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = config;
+        !teams_processes().is_empty()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        is_running(config)
+    }
+}
+
+/// The command lines of Teams' WebView (the browser it draws in).
+fn webview_command_lines() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        // the WebView's browser process itself (its program, not a command line that mentions it)
+        teams_processes().into_iter().map(|(_, args)| args)
+            .filter(|a| a.split(" --").next().unwrap_or("").ends_with("/MacOS/Microsoft Teams WebView"))
+            .collect()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let Ok(out) = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command",
+                "Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe'\" | ForEach-Object { $_.CommandLine }"])
+            .creation_flags(0x0800_0000)
+            .output() else { return Vec::new() };
+        String::from_utf8_lossy(&out.stdout).lines().filter(|l| l.to_lowercase().contains("msteams")).map(str::to_string).collect()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Teams' WebView profiles (where its browser keeps its settings and installed extensions).
+fn webview_profiles() -> Vec<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    let base = dirs::home_dir().map(|h| h.join("Library/Containers/com.microsoft.teams2/Data/Library/Application Support/Microsoft/MSTeams/EBWebView"));
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("LOCALAPPDATA").map(|l| std::path::PathBuf::from(l).join("Packages/MSTeams_8wekyb3d8bbwe/LocalCache/Microsoft/MSTeams/EBWebView"));
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let base: Option<std::path::PathBuf> = None;
+    let Some(base) = base else { return Vec::new() };
+    let Ok(rd) = std::fs::read_dir(&base) else { return Vec::new() };
+    rd.flatten().map(|e| e.path()).filter(|p| p.join("Preferences").is_file() || p.join("Secure Preferences").is_file()).collect()
+}
+
+/// An extension found in Teams' browser profile that isn't Teams' or Theames'.
+pub struct ForeignExtension {
+    pub what: String,
+    /// Its installed files, removed while Teams is closed.
+    pub files: Option<std::path::PathBuf>,
+}
+
+/// Extensions Teams' browser has on record (or installed) that Theames can't verify as its own or as
+/// one of Teams' built-ins. Allowed: built-in ("component") extensions whose files are inside the
+/// Teams app itself, and folders passed on the command line - those only run when Teams is started
+/// with them, which `foreign_extension_flag` watches. Anything else (installed from a package or a
+/// store, registered by another program, an unpacked folder) is foreign.
+pub fn foreign_extension_records() -> Vec<ForeignExtension> {
+    let inside_teams = |p: &str| {
+        !p.contains('/') && !p.contains('\\') // relative: inside the WebView runtime
+            || p.contains("Microsoft Teams.app/Contents/") || p.to_lowercase().contains("windowsapps") && p.to_lowercase().contains("msteams")
+    };
+    let mut out: Vec<ForeignExtension> = Vec::new();
+    for profile in webview_profiles() {
+        let pname = profile.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        for file in ["Preferences", "Secure Preferences"] {
+            let Ok(text) = std::fs::read_to_string(profile.join(file)) else { continue };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+            let Some(settings) = v["extensions"]["settings"].as_object() else { continue };
+            for (id, e) in settings {
+                let location = e["location"].as_i64().unwrap_or(-1);
+                let path = e["path"].as_str().unwrap_or("");
+                let ok = match location {
+                    5 | 10 => inside_teams(path), // built in (component)
+                    8 => true,                    // command line: only runs if Teams is started with it
+                    _ => false,
+                };
+                if !ok && !out.iter().any(|f| f.what.contains(id.as_str())) {
+                    let name = e["manifest"]["name"].as_str().unwrap_or("");
+                    out.push(ForeignExtension {
+                        what: format!("an extension Theames doesn't know is installed in Teams ({id}{}{})", if name.is_empty() { "" } else { ", " }, name),
+                        files: Some(profile.join("Extensions").join(id)).filter(|p| p.is_dir()),
+                    });
+                }
+            }
+        }
+        // packaged extensions Teams' browser installed (Teams itself installs none)
+        if let Ok(rd) = std::fs::read_dir(profile.join("Extensions")) {
+            for e in rd.flatten() {
+                let id = e.file_name().to_string_lossy().into_owned();
+                if e.path().is_dir() && !id.starts_with('.') && !out.iter().any(|f| f.what.contains(&id)) {
+                    out.push(ForeignExtension { what: format!("an extension Theames doesn't know is installed in Teams ({id}, in {pname})"), files: Some(e.path()) });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Is Teams loading any extension other than Theames' own (another --load-extension folder, more
+/// than one, or another way of adding extensions)? Returns what was found. A Teams with no
+/// extension flag at all isn't this (it's handled as "started without the extension").
+pub fn foreign_extension_flag() -> Option<String> {
+    let ours = crate::extension::dir().to_string_lossy().into_owned();
+    for line in webview_command_lines() {
+        let mut found = Vec::new();
+        for (i, _) in line.match_indices("--load-extension=") {
+            let rest = &line[i + "--load-extension=".len()..];
+            let value = if let Some(q) = rest.strip_prefix('"') { q.split('"').next().unwrap_or("") } else { rest.split(' ').next().unwrap_or("") };
+            found.push(value.to_string());
+        }
+        if found.iter().any(|v| v != &ours) || found.len() > 1 {
+            return Some(format!("another extension was being loaded into Teams ({})", found.iter().filter(|v| **v != ours).cloned().collect::<Vec<_>>().join(", ")));
+        }
+        for flag in ["--load-component-extension", "--disable-extensions-except", "--extensions-install-verification", "--enable-unsafe-extension-debugging"] {
+            if line.contains(flag) {
+                return Some(format!("Teams was started with {flag}"));
+            }
+        }
+    }
+    None
 }
 
 /// Windows: Theames is what the taskbar button starts, so bring an already running Teams forward.
@@ -108,13 +296,13 @@ fn kill_teams(config: &Config) {
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
 
-    // Fallback: force-kill any stragglers.
+    // Fallback: force-kill any stragglers (exactly Teams' own processes, by pid).
     let _ = std::process::Command::new("pkill")
         .args(["-x", &config.mac.process_name])
         .status();
-    let _ = std::process::Command::new("pkill")
-        .args(["-f", "Microsoft Teams WebView"])
-        .status();
+    for (pid, _) in teams_processes() {
+        let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).status();
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -247,5 +435,19 @@ pub fn config_clone(config: &Config) -> Config {
         auto_check: false,
         theme_updates_off: Vec::new(),
         channel_port: 0,
+        security_lockout_until: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_teams_own_programs_count() {
+        let ps = "  101 /Applications/Microsoft Teams.app/Contents/Helpers/Microsoft Teams WebView.app/Contents/MacOS/Microsoft Teams WebView --embedded-browser-webview=1 --load-extension=/x\n\
+                  202 /bin/zsh -c open -a \"Microsoft Teams\" --env WEBVIEW2=--remote-debugging-port=9333 # Microsoft Teams.app/Contents/ Microsoft Teams WebView\n\
+                  303 /usr/bin/grep Microsoft Teams.app/Contents/\n\
+                  404 /Applications/Microsoft Teams.app/Contents/MacOS/MSTeams\n";
+        let found: Vec<u32> = super::parse_teams_processes(ps).into_iter().map(|(p, _)| p).collect();
+        assert_eq!(found, vec![101, 404], "a shell or grep that mentions Teams is not Teams");
     }
 }

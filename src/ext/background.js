@@ -121,10 +121,24 @@ async function rpc(action, payload, retried) {
 
 // Mods are files in this extension; the browser injects them, so Teams' page CSP doesn't apply and
 // no code is ever made from strings. Each file calls window.__theamesRunMod(...) (bootstrap.js),
-// which only runs it in pages that want that exact version.
+// which only runs it in pages that want that exact version. A file is only injected while its
+// contents still match the SHA-256 in its name (mods/<sha256>.js): one changed on disk by anything
+// other than Theames is skipped (and Theames puts it back).
+async function intact(file) {
+  try {
+    const want = /^mods\/([0-9a-f]{64})\.js$/.exec(file)[1];
+    const r = await fetch(chrome.runtime.getURL(file), { cache: "no-store" });
+    const got = [...new Uint8Array(await crypto.subtle.digest("SHA-256", await r.arrayBuffer()))].map((b) => b.toString(16).padStart(2, "0")).join("");
+    if (got !== want) console.error("[theames] " + file + " doesn't match its hash; not injecting it");
+    return got === want;
+  } catch { return false; }
+}
 let injecting = Promise.resolve();
-function loadMods(files) {
+function loadMods(wanted) {
   injecting = injecting.then(async () => {
+    const files = [];
+    for (const f of wanted) if (await intact(f)) files.push(f);
+    if (!files.length) return;
     const tabs = await chrome.tabs.query({ url: TEAMS + "/*" });
     for (const t of tabs) {
       try { await chrome.scripting.executeScript({ target: { tabId: t.id }, world: "MAIN", files }); }
